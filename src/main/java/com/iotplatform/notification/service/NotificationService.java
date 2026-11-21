@@ -1,7 +1,9 @@
 package com.iotplatform.notification.service;
 
 import com.iotplatform.notification.channel.Dispatcher;
+import com.iotplatform.notification.data.DeliveryStore;
 import com.iotplatform.notification.data.DeviceLimits;
+import com.iotplatform.notification.data.LimitsEraser;
 import com.iotplatform.notification.data.NormRules;
 import com.iotplatform.notification.data.PlatformData;
 import com.iotplatform.notification.data.PostgresDeviceLimits;
@@ -21,12 +23,14 @@ import com.iotplatform.notification.model.User;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -47,10 +51,27 @@ public class NotificationService {
     private final NormRules normRules;
     private final Dispatcher dispatcher;
     private final int defaultBatteryLimit;
+    private final DeliveryStore deliveries;   // НОВОЕ: частота уведомлений (может быть null в тестах)
+    private final LimitsEraser eraser;        // НОВОЕ: снятие ограничений (может быть null в тестах)
 
+    /** НОВОЕ: допустимая частота сводок: 0 (сразу) или от минуты до 7 суток. */
+    static final int MIN_INTERVAL_SECONDS = 60;
+    static final int MAX_INTERVAL_SECONDS = 7 * 24 * 3600;
+
+    /** НОВОЕ: частота уведомлений по каналам, в секундах (0 = сразу). */
+    public record DeliveryPrefs(int emailIntervalSeconds, int telegramIntervalSeconds) {}
+
+    /** Прежний конструктор оставлен для тестов: без очереди и без снятия ограничений. */
     public NotificationService(PlatformData platform, SettingsStore settings, RuleStore rules,
                                DeviceLimits limits, NormRules normRules,
                                Dispatcher dispatcher, int defaultBatteryLimit) {
+        this(platform, settings, rules, limits, normRules, dispatcher, defaultBatteryLimit, null, null);
+    }
+
+    public NotificationService(PlatformData platform, SettingsStore settings, RuleStore rules,
+                               DeviceLimits limits, NormRules normRules,
+                               Dispatcher dispatcher, int defaultBatteryLimit,
+                               DeliveryStore deliveries, LimitsEraser eraser) {
         this.platform = platform;
         this.settings = settings;
         this.rules = rules;
@@ -58,6 +79,8 @@ public class NotificationService {
         this.normRules = normRules;
         this.dispatcher = dispatcher;
         this.defaultBatteryLimit = defaultBatteryLimit;
+        this.deliveries = deliveries;
+        this.eraser = eraser;
     }
 
     // ---- события от IoT Core ----
@@ -124,8 +147,13 @@ public class NotificationService {
     }
 
     /**
-     * Сохраняет лимиты: заряд в rute, телеметрию в rule (нижняя граница как GE, верхняя как LE).
-     * null (граница не прислана) означает «не менять».
+     * ИЗМЕНЕНО: PUT теперь ЗАМЕНЯЕТ лимиты, а не «дополняет» их (раньше null = «не менять», и ограничение
+     * нельзя было убрать). Правила:
+     *  - battery == null  -> нижняя граница заряда снимается («—» = не задана);
+     *  - telemetry == null (поля нет в запросе) -> границы телеметрии не трогаем;
+     *  - telemetry != null -> список полный: у типа с пустой границей (null) эта граница снимается,
+     *    а типы, которых в списке нет, удаляются совсем (так работает кнопка «убрать строку»).
+     * Заряд хранится в rute, телеметрия в rule (нижняя граница как GE, верхняя как LE).
      */
     public synchronized LimitsView updateDeviceLimits(UUID deviceId, Integer battery, List<TelemetryLimit> telemetry) {
         platform.findDevice(deviceId).orElseThrow(() -> new NotFoundException(deviceId));
@@ -134,28 +162,88 @@ public class NotificationService {
         if (battery != null && (battery < 0 || battery > 100)) {
             errors.put("batteryLimit", "должно быть от 0 до 100");
         }
-        for (TelemetryLimit l : telemetry) {
-            String key = "telemetry " + l.telemetryType();
-            if ((l.lowerBound() != null && !Double.isFinite(l.lowerBound()))
-                    || (l.upperBound() != null && !Double.isFinite(l.upperBound()))) {
-                errors.put(key, "границы должны быть числами");
-            } else if (l.lowerBound() != null && l.upperBound() != null && l.lowerBound() > l.upperBound()) {
-                errors.put(key, "нижняя граница больше верхней");
+        if (telemetry != null) {
+            Set<Short> seen = new HashSet<>();
+            for (TelemetryLimit l : telemetry) {
+                String key = "telemetry " + l.telemetryType();
+                if (!seen.add(l.telemetryType())) {
+                    errors.put(key, "тип указан дважды");
+                } else if ((l.lowerBound() != null && !Double.isFinite(l.lowerBound()))
+                        || (l.upperBound() != null && !Double.isFinite(l.upperBound()))) {
+                    errors.put(key, "границы должны быть числами");
+                } else if (l.lowerBound() != null && l.upperBound() != null && l.lowerBound() > l.upperBound()) {
+                    errors.put(key, "нижняя граница больше верхней");
+                }
             }
         }
         if (!errors.isEmpty()) throw new ValidationException(errors);
 
-        if (!(limits instanceof PostgresDeviceLimits store)) {
-            throw new IllegalStateException("DeviceLimits не поддерживает запись: подключите PostgresDeviceLimits в Main");
+        if (!(limits instanceof PostgresDeviceLimits store) || eraser == null) {
+            throw new IllegalStateException("DeviceLimits не поддерживает запись: подключите PostgresDeviceLimits и LimitsEraser в Main");
         }
-        if (battery != null) {
-            store.saveBatteryLowerBound(deviceId, battery);
-        }
-        for (TelemetryLimit l : telemetry) {
-            if (l.lowerBound() != null) store.saveTelemetryBound(deviceId, l.telemetryType(), true, l.lowerBound());
-            if (l.upperBound() != null) store.saveTelemetryBound(deviceId, l.telemetryType(), false, l.upperBound());
+
+        if (battery != null) store.saveBatteryLowerBound(deviceId, battery);
+        else eraser.clearBatteryLimit(deviceId);
+
+        if (telemetry != null) {
+            Set<Short> submitted = new HashSet<>();
+            for (TelemetryLimit l : telemetry) {
+                submitted.add(l.telemetryType());
+                if (l.lowerBound() != null) store.saveTelemetryBound(deviceId, l.telemetryType(), true, l.lowerBound());
+                else eraser.clearTelemetryBound(deviceId, l.telemetryType(), true);
+                if (l.upperBound() != null) store.saveTelemetryBound(deviceId, l.telemetryType(), false, l.upperBound());
+                else eraser.clearTelemetryBound(deviceId, l.telemetryType(), false);
+            }
+            // типы, которых пользователь убрал из списка, удаляем целиком
+            for (TelemetryLimit old : limits.telemetryLimits(deviceId)) {
+                if (!submitted.contains(old.telemetryType())) {
+                    eraser.clearTelemetryBound(deviceId, old.telemetryType(), true);
+                    eraser.clearTelemetryBound(deviceId, old.telemetryType(), false);
+                }
+            }
         }
         return getDeviceLimits(deviceId);
+    }
+
+    // ---- НОВОЕ: частота уведомлений пользователя (GET/PUT /users/{id}/notification-preferences) ----
+
+    public DeliveryPrefs getDeliveryPrefs(UUID userId) {
+        requireUser(userId);
+        Map<String, Integer> m = requireDeliveries().intervals(userId);
+        return new DeliveryPrefs(m.getOrDefault("email", 0), m.getOrDefault("telegram", 0));
+    }
+
+    /** null = не менять этот канал. Допустимо 0 (сразу) или от 60 с до 7 суток. */
+    public synchronized DeliveryPrefs updateDeliveryPrefs(UUID userId, Integer email, Integer telegram) {
+        requireUser(userId);
+        Map<String, String> errors = new LinkedHashMap<>();
+        if (email == null && telegram == null) {
+            errors.put("body", "укажите emailIntervalSeconds и/или telegramIntervalSeconds");
+        }
+        checkInterval(errors, "emailIntervalSeconds", email);
+        checkInterval(errors, "telegramIntervalSeconds", telegram);
+        if (!errors.isEmpty()) throw new ValidationException(errors);
+
+        DeliveryStore store = requireDeliveries();
+        if (email != null) store.saveInterval(userId, "email", email);
+        if (telegram != null) store.saveInterval(userId, "telegram", telegram);
+        return getDeliveryPrefs(userId);
+    }
+
+    private static void checkInterval(Map<String, String> errors, String field, Integer seconds) {
+        if (seconds == null) return;
+        if (seconds != 0 && (seconds < MIN_INTERVAL_SECONDS || seconds > MAX_INTERVAL_SECONDS)) {
+            errors.put(field, "0 (сразу) или от 1 минуты до 7 суток");
+        }
+    }
+
+    private void requireUser(UUID userId) {
+        platform.findUser(userId).orElseThrow(() -> new NotFoundException(userId));
+    }
+
+    private DeliveryStore requireDeliveries() {
+        if (deliveries == null) throw new IllegalStateException("DeliveryStore не подключён в Main");
+        return deliveries;
     }
 
     // ---- /settings и /norm ----

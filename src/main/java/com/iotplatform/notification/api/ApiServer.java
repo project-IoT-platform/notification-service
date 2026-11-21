@@ -38,6 +38,11 @@ import java.util.concurrent.Executors;
  *                                       (те же данные дублируются в batteryLowerBound и telemetry)
  *   PUT  /devices/{id}/limits        тело {batteryLimit, telemetryLimits} (или batteryLowerBound, telemetry);
  *                                       null/нет поля = не менять -> 200, 400 или 404
+ *                                       ИЗМЕНЕНО: это ЗАМЕНА. batteryLimit = null/нет -> ограничение снимается;
+ *                                       telemetryLimits есть -> список полный (null-граница снимается, типов вне списка
+ *                                       больше нет); telemetryLimits нет -> телеметрия не меняется
+ *   GET  /users/{id}/notification-preferences  -> 200 {"emailIntervalSeconds":..,"telegramIntervalSeconds":..}  (0 = сразу)
+ *   PUT  /users/{id}/notification-preferences  тело то же, поле null/нет = не менять -> 200, 400 или 404
  *   GET  /settings                   -> 200 {"norm":..,"deviation":..}
  *   PUT  /settings                   тело {"norm":..,"deviation":..} -> 200 или 400
  */
@@ -135,6 +140,14 @@ public class ApiServer {
             JsonNode n = MAPPER.readTree(raw);
             Integer battery = n.hasNonNull("batteryLimit") ? integer(n, "batteryLimit") : integer(n, "batteryLowerBound");
             send(ex, 200, limitsJson(service.updateDeviceLimits(id, battery, telemetryLimits(n))));
+        } else if (method.equals("GET") && path.matches("/users/[^/]+/notification-preferences")) {
+            UUID id = UUID.fromString(path.split("/")[2]);
+            send(ex, 200, prefsJson(service.getDeliveryPrefs(id)));
+        } else if (method.equals("PUT") && path.matches("/users/[^/]+/notification-preferences")) {
+            UUID id = UUID.fromString(path.split("/")[2]);
+            JsonNode n = MAPPER.readTree(raw);
+            send(ex, 200, prefsJson(service.updateDeliveryPrefs(id,
+                    integer(n, "emailIntervalSeconds"), integer(n, "telegramIntervalSeconds"))));
         } else if (method.equals("GET") && path.equals("/settings")) {
             send(ex, 200, settingsJson(service.getDefaults()));
         } else if (method.equals("PUT") && path.equals("/settings")) {
@@ -171,11 +184,14 @@ public class ApiServer {
         return new Settings(number(n, "norm"), number(n, "deviation"));
     }
 
-    /** Список границ телеметрии из поля "telemetryLimits" (или "telemetry"): [{telemetryType, lowerBound, upperBound}]. */
+    /**
+     * Список границ телеметрии из поля "telemetryLimits" (или "telemetry"): [{telemetryType, lowerBound, upperBound}].
+     * ИЗМЕНЕНО: если поля нет, возвращает null («телеметрию не трогать»), а пустой массив [] значит «убрать все границы».
+     */
     private static List<TelemetryLimit> telemetryLimits(JsonNode n) {
         List<TelemetryLimit> out = new ArrayList<>();
         JsonNode arr = n.hasNonNull("telemetryLimits") ? n.get("telemetryLimits") : n.get("telemetry");
-        if (arr == null || arr.isNull()) return out;
+        if (arr == null || arr.isNull()) return null;
         if (!arr.isArray()) throw new ValidationException(Map.of("telemetryLimits", "должен быть массивом"));
         for (JsonNode item : arr) {
             Double type = number(item, "telemetryType");
@@ -194,6 +210,13 @@ public class ApiServer {
         m.put("telemetryLimits", v.telemetryLimits());
         m.put("batteryLowerBound", v.batteryLimit());
         m.put("telemetry", v.telemetryLimits());
+        return m;
+    }
+
+    private static Map<String, Integer> prefsJson(NotificationService.DeliveryPrefs p) {
+        Map<String, Integer> m = new LinkedHashMap<>();
+        m.put("emailIntervalSeconds", p.emailIntervalSeconds());
+        m.put("telegramIntervalSeconds", p.telegramIntervalSeconds());
         return m;
     }
 

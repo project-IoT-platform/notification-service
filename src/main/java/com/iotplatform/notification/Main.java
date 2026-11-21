@@ -7,6 +7,8 @@ import com.iotplatform.notification.channel.EmailChannel;
 import com.iotplatform.notification.channel.TelegramChannel;
 import com.iotplatform.notification.config.Config;
 import com.iotplatform.notification.data.DeviceLimits;
+import com.iotplatform.notification.data.LimitsEraser;
+import com.iotplatform.notification.data.PostgresDeliveryStore;
 import com.iotplatform.notification.data.PostgresChatLinks;
 import com.iotplatform.notification.data.PostgresNormRules;
 import com.iotplatform.notification.data.PostgresPlatformData;
@@ -16,6 +18,7 @@ import com.iotplatform.notification.data.PostgresDeviceLimits;
 import com.iotplatform.notification.db.Db;
 import com.iotplatform.notification.email.EmailRenderer;
 import com.iotplatform.notification.email.SmtpEmailSender;
+import com.iotplatform.notification.service.DigestScheduler;
 import com.iotplatform.notification.service.NotificationService;
 import com.iotplatform.notification.telegram.TelegramBot;
 import com.iotplatform.notification.telegram.TelegramClient;
@@ -43,6 +46,8 @@ public class Main {
         PostgresRuleStore rules = new PostgresRuleStore(db);   // таблица rute: нужна только старой команде /battery
         PostgresNormRules normRules = new PostgresNormRules(db);   // /norm: таблицы rule и device_to_rule
         DeviceLimits limits = new PostgresDeviceLimits(db);
+        PostgresDeliveryStore deliveries = new PostgresDeliveryStore(db);   // НОВОЕ: частота уведомлений и очередь событий
+        LimitsEraser eraser = new LimitsEraser(db);                          // НОВОЕ: снятие ограничений устройства
 
         // каналы доставки
         TelegramClient telegram = new TelegramClient(
@@ -62,10 +67,15 @@ public class Main {
         });
         Dispatcher dispatcher = new Dispatcher(List.<Channel>of(
                 new TelegramChannel(telegram, links),
-                new EmailChannel(sender, new EmailRenderer(config), platform)), pool);
+                new EmailChannel(sender, new EmailRenderer(config), platform)), pool, deliveries);   // ИЗМЕНЕНО: + очередь
+
+        // НОВОЕ: раз в 15 секунд отправляет накопленные события общими сводками
+        DigestScheduler digests = new DigestScheduler(deliveries, dispatcher, config.zone);
+        digests.start();
 
         NotificationService service = new NotificationService(
-                platform, settings, rules, limits, normRules, dispatcher, config.defaultBatteryLimit);
+                platform, settings, rules, limits, normRules, dispatcher, config.defaultBatteryLimit,
+                deliveries, eraser);
         TelegramBot bot = new TelegramBot(telegram, service, platform, links, config.zone);
         bot.start();
 
@@ -74,6 +84,7 @@ public class Main {
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             bot.stop();
             api.stop();
+            digests.stop();
             pool.shutdown();
         }));
         System.out.println("Сервис уведомлений запущен на порту " + config.httpPort);
