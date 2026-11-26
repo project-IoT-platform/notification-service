@@ -1,21 +1,13 @@
 package com.iotplatform.notification;
 
 import com.iotplatform.notification.api.ApiServer;
+import com.iotplatform.notification.broker.RabbitMqConsumer;
 import com.iotplatform.notification.channel.Channel;
 import com.iotplatform.notification.channel.Dispatcher;
 import com.iotplatform.notification.channel.EmailChannel;
 import com.iotplatform.notification.channel.TelegramChannel;
 import com.iotplatform.notification.config.Config;
-import com.iotplatform.notification.data.DeviceLimits;
-import com.iotplatform.notification.data.LimitsEraser;
-import com.iotplatform.notification.data.PostgresDeliveryStore;
-import com.iotplatform.notification.data.PostgresChatLinks;
-import com.iotplatform.notification.data.PostgresNormRules;
-import com.iotplatform.notification.data.PostgresPlatformData;
-import com.iotplatform.notification.data.PostgresRuleStore;
-import com.iotplatform.notification.data.PostgresSettingsStore;
-import com.iotplatform.notification.data.PostgresDeviceLimits;
-import com.iotplatform.notification.db.Db;
+import com.iotplatform.notification.data.HttpCoreData;
 import com.iotplatform.notification.email.EmailRenderer;
 import com.iotplatform.notification.email.SmtpEmailSender;
 import com.iotplatform.notification.service.DigestScheduler;
@@ -23,6 +15,7 @@ import com.iotplatform.notification.service.NotificationService;
 import com.iotplatform.notification.telegram.TelegramBot;
 import com.iotplatform.notification.telegram.TelegramClient;
 
+import com.iotplatform.notification.client.CoreClient;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -33,21 +26,8 @@ public class Main {
         System.setProperty("java.net.preferIPv4Stack", "true");
 
         Config config = Config.fromEnvironment();
-        if (config.dbUrl == null) {
-            System.err.println("Не задан DB_URL (а также DB_USER, DB_PASSWORD): адрес той же БД, что у IoT Core.");
-            System.exit(1);
-        }
-
-        // данные: общая БД с IoT Core (сначала должен хотя бы раз запуститься IoT Core, он создаёт таблицы)
-        Db db = new Db(config.dbUrl, config.dbUser, config.dbPassword);
-        PostgresPlatformData platform = new PostgresPlatformData(db);
-        PostgresChatLinks links = new PostgresChatLinks(db);
-        PostgresSettingsStore settings = new PostgresSettingsStore(db, config.defaultNorm, config.defaultDeviation);
-        PostgresRuleStore rules = new PostgresRuleStore(db);   // таблица rute: нужна только старой команде /battery
-        PostgresNormRules normRules = new PostgresNormRules(db);   // /norm: таблицы rule и device_to_rule
-        DeviceLimits limits = new PostgresDeviceLimits(db);
-        PostgresDeliveryStore deliveries = new PostgresDeliveryStore(db);   // НОВОЕ: частота уведомлений и очередь событий
-        LimitsEraser eraser = new LimitsEraser(db);                          // НОВОЕ: снятие ограничений устройства
+        CoreClient core = new CoreClient(config.coreUrl, config.notificationDataToken);
+        HttpCoreData data = new HttpCoreData(core);
 
         // каналы доставки
         TelegramClient telegram = new TelegramClient(
@@ -66,22 +46,35 @@ public class Main {
             return t;
         });
         Dispatcher dispatcher = new Dispatcher(List.<Channel>of(
-                new TelegramChannel(telegram, links),
-                new EmailChannel(sender, new EmailRenderer(config), platform)), pool, deliveries);   // ИЗМЕНЕНО: + очередь
+                new TelegramChannel(telegram, data),
+                new EmailChannel(sender, new EmailRenderer(config), data)), pool, data);   // + очередь
 
-        // НОВОЕ: раз в 15 секунд отправляет накопленные события общими сводками
-        DigestScheduler digests = new DigestScheduler(deliveries, dispatcher, config.zone);
-        digests.start();
+        // раз в 15 секунд отправляет накопленные события общими сводками
+        DigestScheduler digests = new DigestScheduler(data, dispatcher, config.zone);
+
 
         NotificationService service = new NotificationService(
-                platform, settings, rules, limits, normRules, dispatcher, config.defaultBatteryLimit,
-                deliveries, eraser);
-        TelegramBot bot = new TelegramBot(telegram, service, platform, links, config.zone);
-        bot.start();
+                data, data, data, data, dispatcher, data);
+        TelegramBot bot = new TelegramBot(telegram, service, data, data, config.zone);
 
-        ApiServer api = new ApiServer(config.httpPort, service);
-        api.start();
+
+        ApiServer api = new ApiServer(config.httpPort, service, sender, config.notificationDataToken);
+        var consumer = new RabbitMqConsumer();
+        try {
+            consumer.start(config.rabbitMqUri, service, dispatcher);
+            digests.start();
+            bot.start();
+            api.start();
+        } catch (Exception e) {
+            consumer.close();
+            bot.stop();
+            api.stop();
+            digests.stop();
+            pool.shutdownNow();
+            throw e;
+        }
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            consumer.close();
             bot.stop();
             api.stop();
             digests.stop();

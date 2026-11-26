@@ -18,7 +18,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * НОВОЕ: раз в TICK_SECONDS смотрит очередь накопленных событий и отправляет сводки.
+ * Раз в TICK_SECONDS смотрит очередь накопленных событий и отправляет сводки.
  * Правило: сводка уходит, когда с момента ПЕРВОГО накопленного события прошло не меньше выбранного интервала
  * (то есть событие ждёт не дольше интервала, а всё, что пришло за это время, едет одним письмом).
  * Один тик за раз (один поток), поэтому одну и ту же группу дважды не отправить.
@@ -53,7 +53,7 @@ public class DigestScheduler {
         scheduler.scheduleWithFixedDelay(() -> {
             try {
                 tick(Instant.now());
-            } catch (Throwable t) {   // планировщик не должен умирать от одной ошибки
+            } catch (Exception t) {   // планировщик не должен умирать от одной ошибки
                 LOG.log(System.Logger.Level.ERROR, "Ошибка планировщика сводок", t);
             }
         }, TICK_SECONDS, TICK_SECONDS, TimeUnit.SECONDS);

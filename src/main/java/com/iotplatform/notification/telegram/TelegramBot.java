@@ -6,7 +6,6 @@ import com.iotplatform.notification.data.PlatformData;
 import com.iotplatform.notification.exception.NotFoundException;
 import com.iotplatform.notification.exception.ValidationException;
 import com.iotplatform.notification.model.NormOperator;
-import com.iotplatform.notification.model.Rule;
 import com.iotplatform.notification.model.User;
 import com.iotplatform.notification.service.NotificationService;
 
@@ -192,7 +191,7 @@ public class TelegramBot {
                 case "/norm" -> normCommand(p, user);
                 case "/battery" -> {
                     UUID id = UUID.fromString(arg(p, 1));
-                    notifications.updateRule(id, user, new Rule(Integer.parseInt(arg(p, 2)), null, null));
+                    notifications.setBatteryLimit(id, user, Integer.parseInt(arg(p, 2)));
                     yield "Минимальный заряд изменён.\n" + notifications.settingsText(id, user);
                 }
                 default -> "Неизвестная команда.\n" + HELP;

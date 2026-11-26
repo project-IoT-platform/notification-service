@@ -61,14 +61,20 @@ public final class Notifications {
                                               Double lowerBound, Double upperBound, Instant now) {
         String deviationText = deviationText(deviation);
         Map<String, String> details = new LinkedHashMap<>();
-        details.put("Показание", format(r.value()));
-        if (lowerBound != null) details.put("Нижняя граница нормы", format(lowerBound));
-        if (upperBound != null) details.put("Верхняя граница нормы", format(upperBound));
+        if (r.telemetryType() != null) details.put("Тип телеметрии", r.telemetryType().toString());
+        details.put("Показание", exact(r.value()));
+        if (lowerBound != null) details.put("Нижняя граница нормы", exact(lowerBound));
+        if (upperBound != null) details.put("Верхняя граница нормы", exact(upperBound));
         details.put("Отклонение", deviationText);
         return new Notification(NotificationType.TELEMETRY_ALERT, d.userId(), d.id(), d.name(),
                 r.time() != null ? r.time() : now,
                 deviationText + ".", details,
                 "⚠️ Устройство " + d.name() + ": показание " + format(r.value()) + "\n" + deviationText);
+    }
+
+    private static String exact(Double value) {
+        return value != null && Double.isFinite(value)
+                ? BigDecimal.valueOf(value).stripTrailingZeros().toPlainString() : format(value);
     }
 
     /** «Телеметрия меньше нормы на 3» / «Телеметрия больше нормы на 5». */

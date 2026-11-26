@@ -72,14 +72,18 @@ public class SmtpEmailSender implements EmailSender {
         msg.setSentDate(new Date());
         msg.setHeader("Auto-Submitted", "auto-generated");
 
-        MimeBodyPart textPart = new MimeBodyPart();
-        textPart.setText(text, "UTF-8");
-        MimeBodyPart htmlPart = new MimeBodyPart();
-        htmlPart.setText(html, "UTF-8", "html");
-        MimeMultipart alternative = new MimeMultipart("alternative");   // клиент выбирает лучшую часть (HTML)
-        alternative.addBodyPart(textPart);
-        alternative.addBodyPart(htmlPart);
-        msg.setContent(alternative);
+        if (html == null || html.isBlank()) {
+            msg.setText(text, "UTF-8");
+        } else {
+            MimeBodyPart textPart = new MimeBodyPart();
+            textPart.setText(text, "UTF-8");
+            MimeBodyPart htmlPart = new MimeBodyPart();
+            htmlPart.setText(html, "UTF-8", "html");
+            MimeMultipart alternative = new MimeMultipart("alternative");   // клиент выбирает лучшую часть (HTML)
+            alternative.addBodyPart(textPart);
+            alternative.addBodyPart(htmlPart);
+            msg.setContent(alternative);
+        }
         msg.saveChanges();
         return msg;
     }

@@ -2,6 +2,8 @@ package com.iotplatform.notification.email;
 
 import com.iotplatform.notification.config.Config;
 import com.iotplatform.notification.model.Notification;
+import com.iotplatform.notification.model.NotificationType;
+import com.iotplatform.notification.model.Digests;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -48,13 +50,37 @@ public class EmailRenderer {
         Map<String, String> raw = new LinkedHashMap<>();   // готовые HTML-фрагменты
         raw.put("deviceLine", n.deviceName().isBlank() ? ""
                 : "Устройство: <b>" + TemplateEngine.escapeHtml(n.deviceName()) + "</b>");
-        raw.put("detailsRows", detailsRows(n.details()));
+        boolean digest = n.type() == NotificationType.DIGEST;
+        raw.put("detailsRows", digest ? digestRows(n.details()) : detailsRows(n.details()));
         raw.put("deviceLinkBlock", url.map(EmailRenderer::linkBlock).orElse(""));
 
         String html = TemplateEngine.render(template, escaped, raw);
-        String text = n.telegramText() + "\n\nВремя события: " + eventTime
+        String text = (digest ? digestText(n) : n.telegramText()) + "\n\nВремя события: " + eventTime
                 + url.map(u -> "\nУстройство: " + u).orElse("");
         return new Mail(subject, html, text);
+    }
+
+    private static String digestRows(Map<String, String> details) {
+        StringBuilder rows = new StringBuilder();
+        details.forEach((key, value) -> {
+            boolean heading = Digests.isSectionHeading(key) && value.isEmpty();
+            rows.append("<tr><td colspan=\"2\" style=\"")
+                    .append(FONT)
+                    .append(heading
+                            ? "padding:18px 0 8px;font-size:17px;font-weight:bold;color:#0b1f4b;"
+                            : "padding:9px 0;border-bottom:1px solid #e6e9ef;font-size:14px;color:#1b2430;")
+                    .append("\">").append(TemplateEngine.escapeHtml(heading ? key : value)).append("</td></tr>");
+        });
+        return rows.toString();
+    }
+
+    private static String digestText(Notification n) {
+        StringBuilder text = new StringBuilder(n.type().title()).append("\n").append(n.description());
+        n.details().forEach((key, value) -> {
+            if (Digests.isSectionHeading(key) && value.isEmpty()) text.append("\n\n").append(key);
+            else text.append("\n• ").append(value);
+        });
+        return text.toString();
     }
 
     private static String detailsRows(Map<String, String> details) {

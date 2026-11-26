@@ -3,11 +3,8 @@ package com.iotplatform.notification.service;
 import com.iotplatform.notification.channel.Dispatcher;
 import com.iotplatform.notification.data.DeliveryStore;
 import com.iotplatform.notification.data.DeviceLimits;
-import com.iotplatform.notification.data.LimitsEraser;
 import com.iotplatform.notification.data.NormRules;
 import com.iotplatform.notification.data.PlatformData;
-import com.iotplatform.notification.data.PostgresDeviceLimits;
-import com.iotplatform.notification.data.RuleStore;
 import com.iotplatform.notification.data.SettingsStore;
 import com.iotplatform.notification.exception.NotFoundException;
 import com.iotplatform.notification.exception.ValidationException;
@@ -15,7 +12,6 @@ import com.iotplatform.notification.model.Device;
 import com.iotplatform.notification.model.NormOperator;
 import com.iotplatform.notification.model.Notifications;
 import com.iotplatform.notification.model.Reading;
-import com.iotplatform.notification.model.Rule;
 import com.iotplatform.notification.model.Settings;
 import com.iotplatform.notification.model.TelemetryLimit;
 import com.iotplatform.notification.model.User;
@@ -28,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.Set;
@@ -46,41 +43,26 @@ public class NotificationService {
 
     private final PlatformData platform;
     private final SettingsStore settings;
-    private final RuleStore rules;
     private final DeviceLimits limits;
     private final NormRules normRules;
     private final Dispatcher dispatcher;
-    private final int defaultBatteryLimit;
-    private final DeliveryStore deliveries;   // НОВОЕ: частота уведомлений (может быть null в тестах)
-    private final LimitsEraser eraser;        // НОВОЕ: снятие ограничений (может быть null в тестах)
+    private final DeliveryStore deliveries;
 
-    /** НОВОЕ: допустимая частота сводок: 0 (сразу) или от минуты до 7 суток. */
+    /** допустимая частота сводок: 0 (сразу) или от минуты до 7 суток. */
     static final int MIN_INTERVAL_SECONDS = 60;
     static final int MAX_INTERVAL_SECONDS = 7 * 24 * 3600;
 
-    /** НОВОЕ: частота уведомлений по каналам, в секундах (0 = сразу). */
+    /** частота уведомлений по каналам, в секундах (0 = сразу). */
     public record DeliveryPrefs(int emailIntervalSeconds, int telegramIntervalSeconds) {}
 
-    /** Прежний конструктор оставлен для тестов: без очереди и без снятия ограничений. */
-    public NotificationService(PlatformData platform, SettingsStore settings, RuleStore rules,
-                               DeviceLimits limits, NormRules normRules,
-                               Dispatcher dispatcher, int defaultBatteryLimit) {
-        this(platform, settings, rules, limits, normRules, dispatcher, defaultBatteryLimit, null, null);
-    }
-
-    public NotificationService(PlatformData platform, SettingsStore settings, RuleStore rules,
-                               DeviceLimits limits, NormRules normRules,
-                               Dispatcher dispatcher, int defaultBatteryLimit,
-                               DeliveryStore deliveries, LimitsEraser eraser) {
+    public NotificationService(PlatformData platform, SettingsStore settings, DeviceLimits limits,
+                               NormRules normRules, Dispatcher dispatcher, DeliveryStore deliveries) {
         this.platform = platform;
         this.settings = settings;
-        this.rules = rules;
         this.limits = limits;
         this.normRules = normRules;
         this.dispatcher = dispatcher;
-        this.defaultBatteryLimit = defaultBatteryLimit;
-        this.deliveries = deliveries;
-        this.eraser = eraser;
+        this.deliveries = Objects.requireNonNull(deliveries);
     }
 
     // ---- события от IoT Core ----
@@ -139,21 +121,25 @@ public class NotificationService {
 
     // ---- лимиты устройства для фронтенда (GET/PUT /devices/{id}/limits) ----
 
-    /** Текущие лимиты: заряд из rute, границы телеметрии из rule. */
+    /** Текущие лимиты: из Core API. */
     public LimitsView getDeviceLimits(UUID deviceId) {
         platform.findDevice(deviceId).orElseThrow(() -> new NotFoundException(deviceId));
-        Integer battery = limits.batteryLowerBound(deviceId).orElse(null);
-        return new LimitsView(battery, limits.telemetryLimits(deviceId));
+        return readDeviceLimits(deviceId);
+    }
+
+    private LimitsView readDeviceLimits(UUID deviceId) {
+        DeviceLimits.Snapshot snapshot = limits.getLimits(deviceId);
+        return new LimitsView(snapshot.batteryLimit(), snapshot.telemetryLimits());
     }
 
     /**
-     * ИЗМЕНЕНО: PUT теперь ЗАМЕНЯЕТ лимиты, а не «дополняет» их (раньше null = «не менять», и ограничение
+     * PUT теперь ЗАМЕНЯЕТ лимиты, а не «дополняет» их (раньше null = «не менять», и ограничение
      * нельзя было убрать). Правила:
      *  - battery == null  -> нижняя граница заряда снимается («—» = не задана);
      *  - telemetry == null (поля нет в запросе) -> границы телеметрии не трогаем;
      *  - telemetry != null -> список полный: у типа с пустой границей (null) эта граница снимается,
      *    а типы, которых в списке нет, удаляются совсем (так работает кнопка «убрать строку»).
-     * Заряд хранится в rute, телеметрия в rule (нижняя граница как GE, верхняя как LE).
+     * Изменения сохраняются атомарно в Core.
      */
     public synchronized LimitsView updateDeviceLimits(UUID deviceId, Integer battery, List<TelemetryLimit> telemetry) {
         platform.findDevice(deviceId).orElseThrow(() -> new NotFoundException(deviceId));
@@ -178,38 +164,19 @@ public class NotificationService {
         }
         if (!errors.isEmpty()) throw new ValidationException(errors);
 
-        if (!(limits instanceof PostgresDeviceLimits store) || eraser == null) {
-            throw new IllegalStateException("DeviceLimits не поддерживает запись: подключите PostgresDeviceLimits и LimitsEraser в Main");
-        }
-
-        if (battery != null) store.saveBatteryLowerBound(deviceId, battery);
-        else eraser.clearBatteryLimit(deviceId);
-
-        if (telemetry != null) {
-            Set<Short> submitted = new HashSet<>();
-            for (TelemetryLimit l : telemetry) {
-                submitted.add(l.telemetryType());
-                if (l.lowerBound() != null) store.saveTelemetryBound(deviceId, l.telemetryType(), true, l.lowerBound());
-                else eraser.clearTelemetryBound(deviceId, l.telemetryType(), true);
-                if (l.upperBound() != null) store.saveTelemetryBound(deviceId, l.telemetryType(), false, l.upperBound());
-                else eraser.clearTelemetryBound(deviceId, l.telemetryType(), false);
-            }
-            // типы, которых пользователь убрал из списка, удаляем целиком
-            for (TelemetryLimit old : limits.telemetryLimits(deviceId)) {
-                if (!submitted.contains(old.telemetryType())) {
-                    eraser.clearTelemetryBound(deviceId, old.telemetryType(), true);
-                    eraser.clearTelemetryBound(deviceId, old.telemetryType(), false);
-                }
-            }
-        }
-        return getDeviceLimits(deviceId);
+        limits.replaceLimits(deviceId, battery, telemetry);
+        return readDeviceLimits(deviceId);
     }
 
-    // ---- НОВОЕ: частота уведомлений пользователя (GET/PUT /users/{id}/notification-preferences) ----
+    // ---- частота уведомлений пользователя (GET/PUT /users/{id}/notification-preferences) ----
 
     public DeliveryPrefs getDeliveryPrefs(UUID userId) {
         requireUser(userId);
-        Map<String, Integer> m = requireDeliveries().intervals(userId);
+        return readDeliveryPrefs(userId);
+    }
+
+    private DeliveryPrefs readDeliveryPrefs(UUID userId) {
+        Map<String, Integer> m = deliveries.intervals(userId);
         return new DeliveryPrefs(m.getOrDefault("email", 0), m.getOrDefault("telegram", 0));
     }
 
@@ -224,10 +191,8 @@ public class NotificationService {
         checkInterval(errors, "telegramIntervalSeconds", telegram);
         if (!errors.isEmpty()) throw new ValidationException(errors);
 
-        DeliveryStore store = requireDeliveries();
-        if (email != null) store.saveInterval(userId, "email", email);
-        if (telegram != null) store.saveInterval(userId, "telegram", telegram);
-        return getDeliveryPrefs(userId);
+        deliveries.saveIntervals(userId, email, telegram);
+        return readDeliveryPrefs(userId);
     }
 
     private static void checkInterval(Map<String, String> errors, String field, Integer seconds) {
@@ -241,20 +206,16 @@ public class NotificationService {
         platform.findUser(userId).orElseThrow(() -> new NotFoundException(userId));
     }
 
-    private DeliveryStore requireDeliveries() {
-        if (deliveries == null) throw new IllegalStateException("DeliveryStore не подключён в Main");
-        return deliveries;
-    }
-
     // ---- /settings и /norm ----
 
     /** Нижняя граница батарейки, затем «тип телеметрии: нижняя граница: верхняя граница» по каждому типу. */
     public String settingsText(UUID deviceId, User requester) {
         Device d = deviceFor(deviceId, requester);
+        DeviceLimits.Snapshot snapshot = limits.getLimits(deviceId);
         StringBuilder sb = new StringBuilder("Устройство ").append(d.name()).append("\n");
         sb.append("Нижняя граница заряда батареи: ")
-                .append(limits.batteryLowerBound(deviceId).map(v -> v + "%").orElse("не задана"));
-        List<TelemetryLimit> list = limits.telemetryLimits(deviceId);
+                .append(Optional.ofNullable(snapshot.batteryLimit()).map(v -> v + "%").orElse("не задана"));
+        List<TelemetryLimit> list = snapshot.telemetryLimits();
         if (list.isEmpty()) {
             sb.append("\nГраницы телеметрии не заданы");
         } else {
@@ -275,34 +236,15 @@ public class NotificationService {
         deviceFor(deviceId, requester);
         if (!Double.isFinite(value)) throw new ValidationException(Map.of("value", "должно быть числом"));
         NormRules.Result result = normRules.setNorm(deviceId, telemetryType, operator, value);
-        String verb = result == NormRules.Result.CREATED ? "добавлена" : "изменена";
+        String verb = switch (result) { case CREATED -> "добавлена"; case UPDATED -> "изменена"; case SAVED -> "сохранена"; };
         return "Норма " + verb + ": тип " + telemetryType + " " + operator.symbol() + " "
                 + Notifications.format(value);
     }
 
-    // ---- правила устройства из таблицы rute: нужны команде /battery ----
-
-    /** Действующие правила устройства: свои из rute, а чего там нет, берётся из общих значений. */
-    public Rule rulesFor(UUID deviceId) {
-        Settings common = settings.defaults();
-        Rule own = rules.find(deviceId).orElse(new Rule(null, null, null));
-        return new Rule(
-                own.batteryLimit() != null ? own.batteryLimit() : defaultBatteryLimit,
-                own.norm() != null ? own.norm() : common.norm(),
-                own.deviation() != null ? own.deviation() : common.deviation());
-    }
-
-    /** Меняет правила устройства (только владелец или админ). Переданные null значения не меняются. */
-    public synchronized Rule updateRule(UUID deviceId, User requester, Rule change) {
+    public void setBatteryLimit(UUID deviceId, User requester, int value) {
         deviceFor(deviceId, requester);
-        validate(change.batteryLimit(), change.norm(), change.deviation());
-        Rule current = rulesFor(deviceId);
-        Rule merged = new Rule(
-                change.batteryLimit() != null ? change.batteryLimit() : current.batteryLimit(),
-                change.norm() != null ? change.norm() : current.norm(),
-                change.deviation() != null ? change.deviation() : current.deviation());
-        rules.save(deviceId, merged);
-        return merged;
+        if (value < 0 || value > 100) throw new ValidationException(Map.of("batteryLimit", "должно быть от 0 до 100"));
+        limits.replaceLimits(deviceId, value, null);
     }
 
     // ---- ответы для Telegram-бота ----
@@ -330,7 +272,7 @@ public class NotificationService {
     }
 
     public synchronized Settings updateDefaults(Settings s) {
-        validate(null, s.norm(), s.deviation());
+        validateDefaults(s.norm(), s.deviation());
         Settings current = settings.defaults();
         settings.saveDefaults(new Settings(
                 s.norm() != null ? s.norm() : current.norm(),
@@ -338,13 +280,10 @@ public class NotificationService {
         return settings.defaults();
     }
 
-    private void validate(Integer battery, Double norm, Double deviation) {
+    private static void validateDefaults(Double norm, Double deviation) {
         Map<String, String> errors = new LinkedHashMap<>();
-        if (battery == null && norm == null && deviation == null) {
+        if (norm == null && deviation == null) {
             errors.put("body", "укажите norm и/или deviation");
-        }
-        if (battery != null && (battery < 0 || battery > 100)) {
-            errors.put("battery", "должно быть от 0 до 100");
         }
         if (norm != null && !Double.isFinite(norm)) {
             errors.put("norm", "должно быть числом");

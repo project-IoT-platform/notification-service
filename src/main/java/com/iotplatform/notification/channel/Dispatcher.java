@@ -6,6 +6,7 @@ import com.iotplatform.notification.model.Notification;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
@@ -14,9 +15,9 @@ import java.util.concurrent.RejectedExecutionException;
  * send() работает в фоне (SMTP медленный, нельзя задерживать ответ IoT Core).
  * Executor передаётся снаружи: в Main это пул потоков, в тестах Runnable::run (всё выполняется сразу).
  *
- * ИЗМЕНЕНО: если передан DeliveryStore, учитывается выбранная пользователем частота. Для канала с частотой > 0
+ * DeliveryStore учитывает выбранная пользователем частота. Для канала с частотой > 0
  * уведомления типов batchable не отправляются, а кладутся в очередь; сводку из очереди отправляет DigestScheduler
- * через deliverVia(). Без DeliveryStore (старый конструктор) всё уходит сразу, как раньше.
+ * через deliverVia().
  */
 public class Dispatcher {
     private static final System.Logger LOG = System.getLogger(Dispatcher.class.getName());
@@ -25,19 +26,27 @@ public class Dispatcher {
 
     private final List<Channel> channels;
     private final Executor executor;
-    private final DeliveryStore store;   // null = копить нечего, слать сразу
-
-    public Dispatcher(List<Channel> channels, Executor executor) {
-        this(channels, executor, null);
-    }
+    private final DeliveryStore store;
 
     public Dispatcher(List<Channel> channels, Executor executor, DeliveryStore store) {
         this.channels = List.copyOf(channels);
         this.executor = executor;
-        this.store = store;
+        this.store = Objects.requireNonNull(store);
+    }
+
+    private final ThreadLocal<Boolean> synchronous = new ThreadLocal<>();
+
+    public void processSynchronously(Runnable action) {
+        synchronous.set(true);
+        try { action.run(); } finally { synchronous.remove(); }
     }
 
     public void send(Notification n) {
+        if (Boolean.TRUE.equals(synchronous.get())) {
+            if (deliver(n).stream().anyMatch(r -> r.status() == Channel.Status.FAILED))
+                throw new IllegalStateException("Notification delivery failed");
+            return;
+        }
         try {
             executor.execute(() -> deliver(n));
         } catch (RejectedExecutionException e) {
@@ -49,7 +58,7 @@ public class Dispatcher {
     public List<Result> deliver(Notification n) {
         List<Result> results = new ArrayList<>();
         for (Channel channel : channels) {
-            // НОВОЕ: канал настроен на сводки -> событие уходит в очередь, а не в канал
+            // канал настроен на сводки -> событие уходит в очередь, а не в канал
             if (channel.enabled() && shouldQueue(channel, n)) {
                 try {
                     store.enqueue(channel.name(), n);
@@ -68,7 +77,7 @@ public class Dispatcher {
         return results;
     }
 
-    /** НОВОЕ: синхронная отправка в один канал по имени, минуя очередь (для DigestScheduler). Не бросает исключений. */
+    /** синхронная отправка в один канал по имени, минуя очередь (для DigestScheduler). Не бросает исключений. */
     public Result deliverVia(String channelName, Notification n) {
         for (Channel channel : channels) {
             if (channel.name().equals(channelName)) return sendVia(channel, n);
@@ -77,7 +86,7 @@ public class Dispatcher {
     }
 
     private boolean shouldQueue(Channel channel, Notification n) {
-        if (store == null || !n.type().batchable()) return false;
+        if (!n.type().batchable()) return false;
         // в почту идут не все типы; те, что в неё не идут, копить незачем
         if (channel.name().equals("email") && !n.type().byEmail()) return false;
         try {

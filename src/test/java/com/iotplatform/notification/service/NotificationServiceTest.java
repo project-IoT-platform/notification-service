@@ -116,7 +116,7 @@ class NotificationServiceTest {
     }
 
     @Test
-    void settingsWithStubShowsNothingSet() {
+    void settingsWithoutLimitsShowsNothingSet() {
         String text = w.service.settingsText(device.id(), owner);
         assertTrue(text.contains("Нижняя граница заряда батареи: не задана"));
         assertTrue(text.contains("Границы телеметрии не заданы"));

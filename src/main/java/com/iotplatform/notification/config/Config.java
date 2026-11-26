@@ -22,13 +22,9 @@ import java.util.UUID;
  */
 public class Config {
     public final int httpPort;                  // NOTIFICATION_PORT, порт этого сервиса (8081)
-    public final String dbUrl, dbUser, dbPassword;   // DB_URL, DB_USER, DB_PASSWORD (те же, что в db.properties IoT Core)
     public final String telegramToken;          // TELEGRAM_BOT_TOKEN
     public final String telegramApiUrl;         // TELEGRAM_API_URL, необязательно (зеркало API)
     public final String telegramProxy;          // TELEGRAM_PROXY=host:port, необязательно
-    public final double defaultNorm;            // NORM: норма для устройств, у которых нет строки в таблице rute
-    public final double defaultDeviation;       // DEVIATION: отклонение для таких устройств
-    public final int defaultBatteryLimit;       // BATTERY_LIMIT: порог заряда (%) для таких устройств
     public final String deviceUrlTemplate;      // DEVICE_URL_TEMPLATE, например https://host/devices/{deviceId}
     public final String platformName;           // PLATFORM_NAME
     public final ZoneId zone;                   // NOTIFICATION_ZONE, часовой пояс времени в письмах и в /avg
@@ -36,21 +32,17 @@ public class Config {
     public final int smtpPort, smtpTimeoutMs;
     public final String smtpSecurity;           // STARTTLS, SSL или NONE
 
+    public final String coreUrl, notificationDataToken, rabbitMqUri;
+
     private Config(Map<String, String> v) {
+        coreUrl = java.util.Objects.requireNonNullElse(text(v, "CORE_URL"), "http://localhost:8082");
+        notificationDataToken = text(v, "NOTIFICATION_DATA_TOKEN");
+        rabbitMqUri = java.util.Objects.requireNonNullElse(text(v, "RABBITMQ_URI"),
+                "amqp://guest:guest@localhost:5672");
         httpPort = integer(v, "NOTIFICATION_PORT", 8081);
-        dbUrl = text(v, "DB_URL");
-        dbUser = text(v, "DB_USER");
-        dbPassword = text(v, "DB_PASSWORD");
         telegramToken = text(v, "TELEGRAM_BOT_TOKEN");
         telegramApiUrl = text(v, "TELEGRAM_API_URL");
         telegramProxy = text(v, "TELEGRAM_PROXY");
-        defaultNorm = number(v, "NORM", 25);
-        defaultDeviation = number(v, "DEVIATION", 5);
-        int battery = integer(v, "BATTERY_LIMIT", 15);
-        if (battery < 0 || battery > 100) {
-            throw new IllegalArgumentException("BATTERY_LIMIT: ожидается число от 0 до 100, получено " + battery);
-        }
-        defaultBatteryLimit = battery;
         deviceUrlTemplate = text(v, "DEVICE_URL_TEMPLATE");
         String platform = text(v, "PLATFORM_NAME");
         platformName = platform != null ? platform : "IoT Platform";
@@ -133,18 +125,6 @@ public class Config {
             return Integer.parseInt(raw);
         } catch (NumberFormatException e) {
             throw new IllegalArgumentException(key + ": ожидается целое число, получено «" + raw + "»");
-        }
-    }
-
-    private static double number(Map<String, String> v, String key, double def) {
-        String raw = text(v, key);
-        if (raw == null) return def;
-        try {
-            double d = Double.parseDouble(raw.replace(',', '.'));
-            if (!Double.isFinite(d)) throw new NumberFormatException();
-            return d;
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException(key + ": ожидается число, получено «" + raw + "»");
         }
     }
 

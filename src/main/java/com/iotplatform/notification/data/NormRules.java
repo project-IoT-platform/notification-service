@@ -4,9 +4,9 @@ import com.iotplatform.notification.model.NormOperator;
 
 import java.util.UUID;
 
-/** Изменение нормы устройства в таблицах rule и device_to_rule (команда /norm). */
+/** Изменение нормы устройства через хранилище норм (команда /norm). */
 public interface NormRules {
-    enum Result { CREATED, UPDATED }
+    enum Result { CREATED, UPDATED, SAVED }
 
     /**
      * Ищет правило устройства с этим типом телеметрии и оператором.

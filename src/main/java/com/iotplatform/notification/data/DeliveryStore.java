@@ -9,7 +9,7 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * НОВОЕ: частота уведомлений по каналам и очередь накопленных событий.
+ * частота уведомлений по каналам и очередь накопленных событий.
  * Канал = "email" или "telegram" (то же, что Channel.name()).
  * Частота 0 секунд означает «сразу» (поведение по умолчанию, как было раньше).
  */
@@ -21,7 +21,7 @@ public interface DeliveryStore {
     /** Частота по обоим каналам: ключи "email" и "telegram", отсутствующие равны 0. */
     Map<String, Integer> intervals(UUID userId);
 
-    void saveInterval(UUID userId, String channel, int seconds);
+    void saveIntervals(UUID userId, Integer email, Integer telegram);
 
     /** Кладёт уведомление в очередь канала пользователя. */
     void enqueue(String channel, Notification n);
