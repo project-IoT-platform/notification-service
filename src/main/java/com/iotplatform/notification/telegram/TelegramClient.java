@@ -63,11 +63,35 @@ public class TelegramClient {
     }
 
     /** Синхронная отправка для канала уведомлений: ошибка приходит исключением. */
+    public static final class Rejected extends IOException {
+        private final int status;
+
+        Rejected(int status) {
+            super("Telegram HTTP " + status);
+            this.status = status;
+        }
+
+        public boolean rateLimited() {
+            return status == 429;
+        }
+
+        public boolean uncertain() {
+            return status == 408 || status >= 500;
+        }
+    }
+
     public void sendBlocking(long chatId, String text) throws IOException, InterruptedException {
+        sendBlocking(chatId, text, System.nanoTime() + Duration.ofSeconds(10).toNanos());
+    }
+
+    public void sendBlocking(long chatId, String text, long deadline) throws IOException, InterruptedException {
         if (!isConfigured()) throw new IOException("не задан TELEGRAM_BOT_TOKEN");
-        HttpResponse<String> resp = http.send(sendRequest(chatId, text), HttpResponse.BodyHandlers.ofString());
-        if (resp.statusCode() != 200) {
-            throw new IOException("Telegram вернул HTTP " + resp.statusCode() + ": " + resp.body());
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) throw new java.net.http.HttpTimeoutException("Telegram deadline exceeded");
+        var request = sendRequest(chatId, text, Duration.ofNanos(Math.min(remaining, Duration.ofSeconds(10).toNanos())));
+        var response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        try (var body = response.body()) {
+            if (response.statusCode() != 200) throw new Rejected(response.statusCode());
         }
     }
 
@@ -85,10 +109,14 @@ public class TelegramClient {
     }
 
     private HttpRequest sendRequest(long chatId, String text) throws IOException {
+        return sendRequest(chatId, text, Duration.ofSeconds(10));
+    }
+
+    private HttpRequest sendRequest(long chatId, String text, Duration timeout) throws IOException {
         String body = MAPPER.writeValueAsString(Map.of("chat_id", chatId, "text", text));
         try {
             return HttpRequest.newBuilder(URI.create(api + token + "/sendMessage"))
-                    .timeout(Duration.ofSeconds(10))
+                    .timeout(timeout)
                     .header("Content-Type", "application/json; charset=utf-8")
                     .POST(HttpRequest.BodyPublishers.ofString(body))
                     .build();

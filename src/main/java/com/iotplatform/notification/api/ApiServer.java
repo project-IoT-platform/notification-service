@@ -1,6 +1,7 @@
 package com.iotplatform.notification.api;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.iotplatform.notification.exception.NotFoundException;
@@ -32,20 +33,11 @@ public class ApiServer {
 
     private final NotificationService service;
     private final HttpServer server;
-    private final com.iotplatform.notification.email.EmailSender resetSender;
-    private final String resetSecret;
     private final ExecutorService executor = Executors.newFixedThreadPool(8);
 
     /** port = 0: выбрать свободный порт (для тестов). */
     public ApiServer(int port, NotificationService service) throws IOException {
-        this(port, service, null, null);
-    }
-
-    public ApiServer(int port, NotificationService service,
-                     com.iotplatform.notification.email.EmailSender resetSender, String resetSecret) throws IOException {
         this.service = service;
-        this.resetSender = resetSender;
-        this.resetSecret = resetSecret;
         this.server = HttpServer.create(new InetSocketAddress(port), 0);
         this.server.createContext("/", this::handle);
         this.server.setExecutor(executor);
@@ -101,9 +93,7 @@ public class ApiServer {
         boolean put = method.equals("PUT");
         boolean post = method.equals("POST");
 
-        if (post && path.equals("/internal/password-reset-mail")) {
-            sendResetMail(ex, raw);
-        } else if (post && path.matches("/events/(device-registered|user-registered|battery-low|telemetry-alert)")) {
+        if (post && path.matches("/events/(device-registered|user-registered|battery-low|telemetry-alert)")) {
             EventHandler.handle(path.substring(8), MAPPER.readTree(raw), service);
             send(ex, 202, null);
         } else if (post && path.matches("/devices/[^/]+/status")) {
@@ -117,7 +107,7 @@ public class ApiServer {
             UUID id = pathId(path);
             send(ex, 200, prefsJson(get ? service.getDeliveryPrefs(id) : updatePrefs(id, raw)));
         } else if ((get || put) && path.equals("/settings")) {
-            send(ex, 200, settingsJson(get ? service.getDefaults() : service.updateDefaults(settings(raw))));
+            send(ex, 200, settingsJson(get ? service.getDefaults() : updateSettings(raw)));
         } else {
             send(ex, 404, Map.of("error", "Адрес не найден"));
         }
@@ -138,9 +128,15 @@ public class ApiServer {
         return service.updateDeliveryPrefs(id, integer(n, "emailIntervalSeconds"), integer(n, "telegramIntervalSeconds"));
     }
 
-    private static Settings settings(byte[] raw) throws IOException {
-        JsonNode n = MAPPER.readTree(raw);
-        return new Settings(number(n, "norm"), number(n, "deviation"));
+    private Settings updateSettings(byte[] raw) throws IOException {
+        // Сохраняем JSON-числа до проверки диапазона в Core.
+        JsonNode patch = MAPPER.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).readTree(raw);
+        return service.updateDefaults(settingsNumber(patch, "norm"), settingsNumber(patch, "deviation"));
+    }
+
+    private static Number settingsNumber(JsonNode patch, String field) {
+        JsonNode value = numericField(patch, field);
+        return value == null ? null : value.numberValue();
     }
 
     /**
@@ -184,45 +180,20 @@ public class ApiServer {
     }
 
     private static Double number(JsonNode n, String field) {
+        JsonNode value = numericField(n, field);
+        return value == null ? null : value.asDouble();
+    }
+
+    private static JsonNode numericField(JsonNode n, String field) {
         if (!n.hasNonNull(field)) return null;
-        if (!n.get(field).isNumber()) throw new ValidationException(Map.of(field, "должно быть числом"));
-        return n.get(field).asDouble();
+        JsonNode value = n.get(field);
+        if (!value.isNumber()) throw new ValidationException(Map.of(field, "должно быть числом"));
+        return value;
     }
 
     private static Integer integer(JsonNode n, String field) {
         Double d = number(n, field);
         return d == null ? null : d.intValue();
-    }
-
-    private void sendResetMail(HttpExchange exchange, byte[] raw) throws IOException {
-        String authorization = exchange.getRequestHeaders().getFirst("Authorization");
-        if (resetSecret == null || resetSecret.isBlank() || authorization == null ||
-                !java.security.MessageDigest.isEqual(("Bearer " + resetSecret).getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                        authorization.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
-            send(exchange, 403, null);
-            return;
-        }
-        if (resetSender == null || !resetSender.isConfigured()) {
-            send(exchange, 503, null);
-            return;
-        }
-        JsonNode form = MAPPER.readTree(raw);
-        String email = form.path("email").asText();
-        String link = form.path("link").asText();
-        if (email.isBlank() || !link.matches("https?://[^\\s]+#reset=[A-Za-z0-9_-]{43}")) {
-            send(exchange, 400, null);
-            return;
-        }
-        try {
-            resetSender.send(email, "Восстановление пароля IoT Core", null,
-                    "Чтобы задать новый пароль, откройте ссылку в течение 20 минут:\n" + link
-                            + "\n\nЕсли вы не запрашивали восстановление, проигнорируйте письмо.");
-        } catch (com.iotplatform.notification.exception.DeliveryException error) {
-            LOG.log(System.Logger.Level.ERROR, "Не удалось отправить письмо восстановления", error);
-            send(exchange, 503, null);
-            return;
-        }
-        send(exchange, 204, null);
     }
 
     private static void send(HttpExchange ex, int status, Object body) throws IOException {

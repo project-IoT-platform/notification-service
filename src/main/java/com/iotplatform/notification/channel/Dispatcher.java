@@ -1,28 +1,30 @@
 package com.iotplatform.notification.channel;
 
+import com.iotplatform.notification.client.CoreClient;
 import com.iotplatform.notification.data.DeliveryStore;
+import com.iotplatform.notification.data.EventDeliveryStore;
+import com.iotplatform.notification.data.EventDeliveryStore.Outcome;
 import com.iotplatform.notification.exception.DeliveryException;
 import com.iotplatform.notification.model.Notification;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 
-/**
- * Рассылает уведомление по всем каналам. Ошибка одного канала не мешает другим: она пишется в лог.
- * send() работает в фоне (SMTP медленный, нельзя задерживать ответ IoT Core).
- * Executor передаётся снаружи: в Main это пул потоков, в тестах Runnable::run (всё выполняется сразу).
- *
- * DeliveryStore учитывает выбранная пользователем частота. Для канала с частотой > 0
- * уведомления типов batchable не отправляются, а кладутся в очередь; сводку из очереди отправляет DigestScheduler
- * через deliverVia().
- */
 public class Dispatcher {
     private static final System.Logger LOG = System.getLogger(Dispatcher.class.getName());
+    private static final long OPERATION_NANOS = TimeUnit.SECONDS.toNanos(60);
+    private static final long CORE_REQUEST_NANOS = TimeUnit.SECONDS.toNanos(CoreClient.REQUEST_TIMEOUT_SECONDS);
 
     public record Result(String channel, Channel.Status status, String error) {}
+    public enum EventStatus { DELIVERED, BUFFERED, SKIPPED, COMPLETED, BUSY, TEMPORARY, PERMANENT }
+    public record EventResult(String channel, EventStatus status) {}
 
     private final List<Channel> channels;
     private final Executor executor;
@@ -34,19 +36,7 @@ public class Dispatcher {
         this.store = Objects.requireNonNull(store);
     }
 
-    private final ThreadLocal<Boolean> synchronous = new ThreadLocal<>();
-
-    public void processSynchronously(Runnable action) {
-        synchronous.set(true);
-        try { action.run(); } finally { synchronous.remove(); }
-    }
-
     public void send(Notification n) {
-        if (Boolean.TRUE.equals(synchronous.get())) {
-            if (deliver(n).stream().anyMatch(r -> r.status() == Channel.Status.FAILED))
-                throw new IllegalStateException("Notification delivery failed");
-            return;
-        }
         try {
             executor.execute(() -> deliver(n));
         } catch (RejectedExecutionException e) {
@@ -54,30 +44,132 @@ public class Dispatcher {
         }
     }
 
-    /** Синхронная доставка; никогда не бросает исключений, результат по каждому каналу в списке. */
     public List<Result> deliver(Notification n) {
         List<Result> results = new ArrayList<>();
         for (Channel channel : channels) {
-            // канал настроен на сводки -> событие уходит в очередь, а не в канал
-            if (channel.enabled() && shouldQueue(channel, n)) {
-                try {
+            try {
+                if (channel.enabled() && shouldQueue(channel, n)) {
                     store.enqueue(channel.name(), n);
-                    results.add(new Result(channel.name(), Channel.Status.SKIPPED, "в очереди на сводку"));
-                    continue;
-                } catch (RuntimeException e) {
-                    // очередь недоступна: лучше отправить сразу, чем потерять событие
-                    LOG.log(System.Logger.Level.ERROR, "Не удалось поставить в очередь, шлём сразу: " + e);
+                    results.add(new Result(channel.name(), Channel.Status.BUFFERED, null));
+                } else {
+                    results.add(sendVia(channel, n));
                 }
+            } catch (RuntimeException e) {
+                results.add(failed(channel, e));
             }
-            results.add(sendVia(channel, n));
         }
-        StringBuilder line = new StringBuilder("Уведомление " + n.type() + " для пользователя " + n.userId() + ":");
-        for (Result r : results) line.append(' ').append(r.channel()).append('=').append(r.status());
-        LOG.log(System.Logger.Level.INFO, line.toString());
         return results;
     }
 
-    /** синхронная отправка в один канал по имени, минуя очередь (для DigestScheduler). Не бросает исключений. */
+    public List<EventResult> deliverEvent(UUID eventId, Notification notification, EventDeliveryStore deliveries) {
+        return channels.stream().map(channel ->
+                new EventResult(channel.name(), deliverEvent(eventId, notification, channel, deliveries, null))).toList();
+    }
+
+    public List<EventResult> deliverPasswordReset(UUID event, UUID requestId, EventDeliveryStore deliveries) {
+        for (Channel channel : channels) {
+            if (!(channel instanceof EmailChannel email)) continue;
+            EventStatus result = deliverEvent(event, null, email, deliveries, requestId);
+            if (result == EventStatus.DELIVERED || result == EventStatus.COMPLETED) {
+                try {
+                    deliveries.erasePasswordReset(requestId);
+                } catch (RuntimeException failure) {
+                    result = status(failure);
+                }
+            }
+            return List.of(new EventResult(email.name(), result));
+        }
+        return List.of(new EventResult("email", EventStatus.TEMPORARY));
+    }
+
+    private EventStatus deliverEvent(UUID event, Notification n, Channel channel, EventDeliveryStore deliveries,
+                                     UUID recoveryRequest) {
+        String name = channel.name();
+        long deadline = System.nanoTime() + OPERATION_NANOS;
+        EventDeliveryStore.Claim claim;
+        try {
+            claim = deliveries.claim(event, name);
+        } catch (RuntimeException e) {
+            return status(e);
+        }
+        if (claim.state() == EventDeliveryStore.State.COMPLETED) return EventStatus.COMPLETED;
+        if (claim.state() == EventDeliveryStore.State.BUSY) return EventStatus.BUSY;
+
+        UUID token = claim.token();
+        boolean uncertain = false;
+        try {
+            Outcome outcome = Outcome.SKIPPED;
+            if (recoveryRequest != null) {
+                requireCoreBudget(deadline);
+                var recovery = deliveries.passwordReset(recoveryRequest);
+                if (recovery.isPresent()) {
+                    long remaining = Duration.between(Instant.now(), recovery.get().expiresAt()).toNanos();
+                    if (remaining > 0) {
+                        requireCoreBudget(deadline);
+                        long now = System.nanoTime();
+                        long transportDeadline = now + Math.min(remaining, deadline - now - CORE_REQUEST_NANOS);
+                        uncertain = true;
+                        outcome = directOutcome(((EmailChannel) channel).sendPasswordReset(recovery.get(), transportDeadline));
+                    }
+                }
+            } else if (n != null && channel.enabled()) {
+                if (shouldQueue(channel, n)) {
+                    requireCoreBudget(deadline);
+                    uncertain = true;
+                    deliveries.buffer(event, name, token, n);
+                    return EventStatus.BUFFERED;
+                }
+                requireCoreBudget(deadline);
+                uncertain = true;
+                Channel.Status result = channel.send(n, deadline - CORE_REQUEST_NANOS);
+                outcome = directOutcome(result);
+            }
+            requireCoreBudget(deadline);
+            uncertain = true;
+            deliveries.complete(event, name, token, outcome);
+            return outcome == Outcome.DELIVERED ? EventStatus.DELIVERED : EventStatus.SKIPPED;
+        } catch (DeliveryException e) {
+            if (e.kind() != DeliveryException.Kind.UNCERTAIN) release(event, name, token, deadline, deliveries);
+            return e.kind() == DeliveryException.Kind.PERMANENT ? EventStatus.PERMANENT : EventStatus.TEMPORARY;
+        } catch (RuntimeException e) {
+            if (!uncertain) release(event, name, token, deadline, deliveries);
+            return status(e);
+        }
+    }
+
+    private static Outcome directOutcome(Channel.Status result) throws DeliveryException {
+        return switch (result) {
+            case SENT -> Outcome.DELIVERED;
+            case NO_RECIPIENT, SKIPPED, DISABLED -> Outcome.SKIPPED;
+            default -> throw new DeliveryException("Unexpected channel result");
+        };
+    }
+
+    private static void requireCoreBudget(long deadline) {
+        if (deadline - System.nanoTime() < CORE_REQUEST_NANOS || Thread.currentThread().isInterrupted()) {
+            throw new OperationDeadline();
+        }
+    }
+
+    private static void release(UUID event, String channel, UUID token, long deadline, EventDeliveryStore deliveries) {
+        if (deadline - System.nanoTime() < CORE_REQUEST_NANOS || Thread.currentThread().isInterrupted()) return;
+        try {
+            deliveries.release(event, channel, token);
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.WARNING, "Release failed for event {0}, channel {1}, category {2}",
+                    event, channel, status(e));
+        }
+    }
+
+    public static EventStatus status(RuntimeException failure) {
+        return failure instanceof OperationDeadline
+                || failure instanceof CoreClient.Failure core && core.temporary()
+                ? EventStatus.TEMPORARY : EventStatus.PERMANENT;
+    }
+
+    private static final class OperationDeadline extends RuntimeException {}
+
+    /** Синхронная отправка сводки в указанный канал. */
     public Result deliverVia(String channelName, Notification n) {
         for (Channel channel : channels) {
             if (channel.name().equals(channelName)) return sendVia(channel, n);
@@ -86,30 +178,21 @@ public class Dispatcher {
     }
 
     private boolean shouldQueue(Channel channel, Notification n) {
-        if (!n.type().batchable()) return false;
-        // в почту идут не все типы; те, что в неё не идут, копить незачем
-        if (channel.name().equals("email") && !n.type().byEmail()) return false;
+        if (!n.type().batchable() || channel.name().equals("email") && !n.type().byEmail()) return false;
+        return store.intervalSeconds(n.userId(), channel.name()) > 0;
+    }
+
+    private static Result sendVia(Channel channel, Notification n) {
         try {
-            return store.intervalSeconds(n.userId(), channel.name()) > 0;
-        } catch (RuntimeException e) {
-            LOG.log(System.Logger.Level.ERROR, "Не удалось прочитать частоту уведомлений, шлём сразу: " + e);
-            return false;
+            return new Result(channel.name(), channel.enabled() ? channel.send(n) : Channel.Status.DISABLED, null);
+        } catch (DeliveryException | RuntimeException e) {
+            return failed(channel, e);
         }
     }
 
-    private Result sendVia(Channel channel, Notification n) {
-        try {
-            if (!channel.enabled()) {
-                return new Result(channel.name(), Channel.Status.DISABLED, null);
-            }
-            return new Result(channel.name(), channel.send(n), null);
-        } catch (DeliveryException e) {
-            LOG.log(System.Logger.Level.ERROR, "Не удалось отправить " + n.type()
-                    + " по каналу " + channel.name() + ": " + e.getMessage());
-            return new Result(channel.name(), Channel.Status.FAILED, e.getMessage());
-        } catch (Exception e) {
-            LOG.log(System.Logger.Level.ERROR, "Непредвиденная ошибка канала " + channel.name(), e);
-            return new Result(channel.name(), Channel.Status.FAILED, String.valueOf(e));
-        }
+    private static Result failed(Channel channel, Exception failure) {
+        String type = failure.getClass().getSimpleName();
+        LOG.log(System.Logger.Level.ERROR, "Доставка по каналу {0} завершилась ошибкой {1}", channel.name(), type);
+        return new Result(channel.name(), Channel.Status.FAILED, type);
     }
 }

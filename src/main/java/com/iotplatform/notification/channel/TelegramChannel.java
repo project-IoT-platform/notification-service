@@ -30,15 +30,25 @@ public class TelegramChannel implements Channel {
 
     @Override
     public Status send(Notification n) throws DeliveryException {
+        return send(n, 0);
+    }
+
+    @Override
+    public Status send(Notification n, long deadlineNanos) throws DeliveryException {
         Optional<Long> chatId = links.findChatId(n.userId());
         if (chatId.isEmpty()) return Status.NO_RECIPIENT;   // пользователь не писал боту
         try {
-            telegram.sendBlocking(chatId.get(), n.telegramText());
+            if (deadlineNanos == 0) telegram.sendBlocking(chatId.get(), n.telegramText());
+            else telegram.sendBlocking(chatId.get(), n.telegramText(), deadlineNanos);
+        } catch (TelegramClient.Rejected e) {
+            var kind = e.uncertain() ? DeliveryException.Kind.UNCERTAIN
+                    : e.rateLimited() ? DeliveryException.Kind.TEMPORARY : DeliveryException.Kind.PERMANENT;
+            throw new DeliveryException("Telegram rejected delivery", e, kind);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new DeliveryException("Telegram: отправка прервана", e);
+            throw new DeliveryException("Telegram interrupted", e, DeliveryException.Kind.UNCERTAIN);
         } catch (IOException e) {
-            throw new DeliveryException("Telegram: " + e.getMessage(), e);
+            throw new DeliveryException("Telegram transport failure", e, DeliveryException.Kind.UNCERTAIN);
         }
         return Status.SENT;
     }
