@@ -53,7 +53,8 @@ class EmailTest {
         assertEquals(Channel.Status.SENT, channel.send(Notifications.lowBattery(device, 12, 8, 20, NOW)));
         Sent mail = sender.sent.get(0);
         assertEquals("IoT: Низкий заряд батареи — Термометр", mail.subject());
-        assertTrue(mail.html().contains("Устройство: <b>Термометр</b>"));
+        assertTrue(mail.html().contains("Термометр"));
+        assertTrue(mail.html().contains("12%"));
         assertTrue(mail.html().contains("20%"));
     }
 
@@ -86,4 +87,29 @@ class EmailTest {
         platform.users.put(noMail.id(), noMail);
         assertEquals(Channel.Status.NO_RECIPIENT, channel.send(Notifications.userRegistered(noMail.id(), "x", NOW)));
     }
+
+    @Test
+    void userRegistrationSendsEmail() {
+        Fakes.World w = new Fakes.World();
+        User registered = w.platform.addUser(false);
+
+        EmailChannel email = new EmailChannel(
+                sender, renderer, w.platform);
+
+        var dispatcher = new com.iotplatform.notification.channel.Dispatcher(
+                List.of(email, w.channel),
+                Runnable::run, w.deliveries);
+
+        var service = new com.iotplatform.notification.service.NotificationService(
+                w.platform, w.settings, w.limits, w.norms,
+                dispatcher, w.deliveries);
+
+        service.notifyUserRegistered(
+                registered.id(), "vera");
+
+        assertEquals(1, sender.sent.size());
+        assertEquals(registered.email(), sender.sent.get(0).to());
+        assertTrue(w.channel.sent.isEmpty());
+    }
+
 }

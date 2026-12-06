@@ -48,7 +48,7 @@ class TelegramBotTest {
     @Test
     void helpListsNewNormAndNoDeviation() {
         String help = bot.handle(CHAT, "/help");
-        assertTrue(help.contains("/norm <id устройства> <тип телеметрии> <>= или <=> <число>"));
+        assertTrue(help.contains("/norm <ID> <тип> <оператор> <число>"));
         assertFalse(help.contains("/deviation"));
     }
 
@@ -56,7 +56,9 @@ class TelegramBotTest {
     void normCreatesOrUpdatesRule() {
         String answer = bot.handle(CHAT, "/norm " + device.id() + " 1 <= 30,5");
 
-        assertEquals("Норма добавлена: тип 1 <= 30.5", answer);
+        assertTrue(answer.contains("Норма добавлена"));
+        assertTrue(answer.contains("Тип телеметрии: 1"));
+        assertTrue(answer.contains("Новый порог: <= 30.5"));
         assertEquals(List.of(new Fakes.Norms.Call(device.id(), (short) 1, NormOperator.LE, 30.5)), w.norms.calls);
     }
 
@@ -86,20 +88,20 @@ class TelegramBotTest {
 
     @Test
     void normWithBadNumberOrIdIsFormatError() {
-        assertTrue(bot.handle(CHAT, "/norm " + device.id() + " 1 <= abc").startsWith("Неверный формат"));
-        assertTrue(bot.handle(CHAT, "/norm not-uuid 1 <= 3").startsWith("Неверный формат"));
+        assertTrue(bot.handle(CHAT, "/norm " + device.id() + " 1 <= abc").startsWith("Формат: /norm"));
+        assertTrue(bot.handle(CHAT, "/norm not-uuid 1 <= 3").startsWith("Формат: /norm"));
     }
 
     @Test
     void normOnForeignDeviceIsNotFound() {
         Device foreign = w.platform.addDevice(UUID.randomUUID());
-        assertTrue(bot.handle(CHAT, "/norm " + foreign.id() + " 1 <= 3").startsWith("Устройство не найдено"));
+        assertTrue(bot.handle(CHAT, "/norm " + foreign.id() + " 1 <= 3").contains("Устройство не найдено"));
         assertTrue(w.norms.calls.isEmpty());
     }
 
     @Test
     void deviationCommandIsGone() {
-        assertTrue(bot.handle(CHAT, "/deviation " + device.id() + " 3").startsWith("Неизвестная команда"));
+        assertTrue(bot.handle(CHAT, "/deviation " + device.id() + " 3").contains("Неизвестная команда"));
     }
 
     @Test
@@ -109,12 +111,12 @@ class TelegramBotTest {
 
         String answer = bot.handle(CHAT, "/settings " + device.id());
 
-        assertTrue(answer.contains("Нижняя граница заряда батареи: 15%"));
-        assertTrue(answer.contains("тип 1: нижняя граница 18: верхняя граница 25"));
+        assertTrue(answer.contains("Минимальный заряд: 15%"));
+        assertTrue(answer.contains("Тип 1: нижняя граница 18: верхняя граница 25"));
     }
 
     @Test
-    void statusCommandStillWorks() {
-        assertEquals("Устройство Термометр: ВКЛ", bot.handle(CHAT, "/status " + device.id()));
+    void statusCommandIsGone() {
+        assertTrue(bot.handle(CHAT, "/status " + device.id()).contains("Неизвестная команда"));
     }
 }

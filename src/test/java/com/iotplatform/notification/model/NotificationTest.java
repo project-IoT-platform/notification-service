@@ -67,7 +67,8 @@ class NotificationsTest {
         assertEquals("12%", n.details().get("Заряд"));
         assertEquals("20%", n.details().get("Нижняя допустимая граница"));
         assertEquals("8%", n.details().get("Ниже границы на"));
-        assertTrue(n.telegramText().contains("нижняя граница 20%, ниже на 8%"), n.telegramText());
+        assertTrue(n.telegramText().contains("Минимальный заряд: 20%"));
+        assertTrue(n.telegramText().contains("Отклонение: 8 п. п."));
     }
 
     @Test

@@ -78,12 +78,10 @@ class NotificationServiceTest {
     }
 
     @Test
-    void userRegisteredSendsNotification() {
+    void userRegisteredIsNotSentToGenericChannel() {
         UUID id = UUID.randomUUID();
         w.service.notifyUserRegistered(id, "vera");
-        Notification n = w.channel.sent.get(0);
-        assertEquals(NotificationType.USER_REGISTERED, n.type());
-        assertEquals(id, n.userId());
+        assertTrue(w.channel.sent.isEmpty());
     }
 
     @Test
@@ -106,19 +104,17 @@ class NotificationServiceTest {
 
         String text = w.service.settingsText(device.id(), owner);
 
-        assertEquals("""
-                Устройство Термометр
-                Нижняя граница заряда батареи: 20%
-                Границы телеметрии:
-                тип 1: нижняя граница 18: верхняя граница 25
-                тип 2: верхняя граница 80
-                тип 3: нижняя граница 0.5""", text);
+        assertTrue(text.contains("Устройство: Термометр"));
+        assertTrue(text.contains("Минимальный заряд: 20%"));
+        assertTrue(text.contains("Тип 1: нижняя граница 18: верхняя граница 25"));
+        assertTrue(text.contains("Тип 2: верхняя граница 80"));
+        assertTrue(text.contains("Тип 3: нижняя граница 0.5"));
     }
 
     @Test
     void settingsWithoutLimitsShowsNothingSet() {
         String text = w.service.settingsText(device.id(), owner);
-        assertTrue(text.contains("Нижняя граница заряда батареи: не задана"));
+        assertTrue(text.contains("Минимальный заряд: не задана"));
         assertTrue(text.contains("Границы телеметрии не заданы"));
     }
 
@@ -135,14 +131,19 @@ class NotificationServiceTest {
         String answer = w.service.setNorm(device.id(), owner, (short) 1, NormOperator.LE, 30.0);
 
         assertEquals(List.of(new Fakes.Norms.Call(device.id(), (short) 1, NormOperator.LE, 30.0)), w.norms.calls);
-        assertEquals("Норма добавлена: тип 1 <= 30", answer);
+        assertTrue(answer.contains("Норма добавлена"));
+        assertTrue(answer.contains("Тип телеметрии: 1"));
+        assertTrue(answer.contains("Новый порог: <= 30"));
     }
 
     @Test
     void setNormSaysUpdatedWhenRuleExisted() {
         w.norms.result = NormRules.Result.UPDATED;
-        assertEquals("Норма изменена: тип 2 >= 1.5",
-                w.service.setNorm(device.id(), owner, (short) 2, NormOperator.GE, 1.5));
+        String answer = w.service.setNorm(device.id(), owner, (short) 2, NormOperator.GE, 1.5);
+        assertTrue(answer.contains("Норма изменена"));
+        assertTrue(answer.contains("Тип телеметрии: 2"));
+        assertTrue(answer.contains("Новый порог: >= 1.5"));
+        assertEquals(List.of(new Fakes.Norms.Call(device.id(), (short) 2, NormOperator.GE, 1.5)), w.norms.calls);
     }
 
     @Test

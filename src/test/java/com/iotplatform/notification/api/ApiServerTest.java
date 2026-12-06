@@ -73,8 +73,7 @@ class ApiServerTest {
         UUID id = UUID.randomUUID();
         assertEquals(202, post("/events/user-registered",
                 "{\"userId\":\"" + id + "\",\"username\":\"vera\",\"email\":\"v@x.ru\"}").statusCode());
-        assertEquals(NotificationType.USER_REGISTERED, w.channel.sent.get(0).type());
-        assertEquals(id, w.channel.sent.get(0).userId());
+        assertTrue(w.channel.sent.isEmpty());
     }
 
     @Test
