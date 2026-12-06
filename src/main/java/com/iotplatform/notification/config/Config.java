@@ -33,8 +33,10 @@ public class Config {
     public final String smtpSecurity;           // STARTTLS, SSL или NONE
 
     public final String coreUrl, notificationDataToken, rabbitMqUri;
+    public final String frontendUrl;
 
     private Config(Map<String, String> v) {
+        frontendUrl = java.util.Objects.requireNonNullElse(text(v, "IOT_FRONTEND_URL"), "http://localhost:3001/");
         coreUrl = java.util.Objects.requireNonNullElse(text(v, "CORE_URL"), "http://localhost:8082");
         notificationDataToken = text(v, "NOTIFICATION_DATA_TOKEN");
         rabbitMqUri = java.util.Objects.requireNonNullElse(text(v, "RABBITMQ_URI"),

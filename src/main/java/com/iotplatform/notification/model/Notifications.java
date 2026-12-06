@@ -19,9 +19,9 @@ public final class Notifications {
         if (d.geolocation() != null) details.put("Геолокация", d.geolocation());
         return new Notification(NotificationType.DEVICE_REGISTERED, d.userId(), d.id(), d.name(), now,
                 "Устройство зарегистрировано на платформе.", details,
-                "📟 Зарегистрировано устройство\n"
-                        + "Название: " + d.name() + "\n"
-                        + "ID: " + d.id());
+                "🎉 Устройство зарегистрировано!\n"
+                        + "📟 Название: " + d.name() + "\n"
+                        + "🆔 ID: " + d.id() + (d.manufacturer() == null ? "" : "\n🏭 Производитель: " + d.manufacturer()) + "\n🚀 Устройство добавлено в личный кабинет.");
     }
 
     /** ИЗМЕНЕНО: письмо новому пользователю с ID для подтверждения регистрации. */
@@ -44,11 +44,10 @@ public final class Notifications {
         details.put("Заряд", level + "%");
         if (lowerBound != null) details.put("Нижняя допустимая граница", lowerBound + "%");
         if (belowBy != null) details.put("Ниже границы на", belowBy + "%");
-        String text = "🪫 Батарея разряжается\n"
-                + "Устройство: " + d.name() + "\n"
-                + "Заряд: " + level + "%"
-                + (lowerBound != null ? " (нижняя граница " + lowerBound + "%"
-                + (belowBy != null ? ", ниже на " + belowBy + "%" : "") + ")" : "");
+        String text = "🪫 Низкий заряд батареи\n📟 Устройство: " + d.name() + "\n🔋 Текущий заряд: " + level + "%"
+                + (lowerBound == null ? "" : "\n🎯 Минимальный заряд: " + lowerBound + "%")
+                + (belowBy == null ? "" : "\n📉 Отклонение: " + belowBy + " п. п.")
+                + "\n🔌 Зарядите устройство или замените батарею.";
         return new Notification(NotificationType.LOW_BATTERY, d.userId(), d.id(), d.name(), now,
                 "Батарея устройства разряжается: заряд ниже допустимой границы.", details, text);
     }
@@ -69,9 +68,15 @@ public final class Notifications {
         return new Notification(NotificationType.TELEMETRY_ALERT, d.userId(), d.id(), d.name(),
                 r.time() != null ? r.time() : now,
                 deviationText + ".", details,
-                "⚠️ Устройство " + d.name() + ": показание " + format(r.value()) + "\n" + deviationText);
+                "🚨 " + (deviation != null && deviation < 0 ? "Значение ниже нормы" : deviation != null && deviation > 0 ? "Превышение нормы" : "Отклонение от нормы")
+                        + "\n📟 Устройство: " + d.name() + "\n" + emoji(r.telemetryType()) + " Показание: " + format(r.value()) + unit(r.telemetryType())
+                        + (lowerBound == null ? "" : "\n🎯 Нижняя граница: " + format(lowerBound) + unit(r.telemetryType()))
+                        + (upperBound == null ? "" : "\n🎯 Верхняя граница: " + format(upperBound) + unit(r.telemetryType()))
+                        + "\n📊 " + deviationText + "\n🔍 Проверьте контролируемый объект.");
     }
 
+    public static String emoji(Short type) { return type == null ? "📊" : switch(type) {case 1 -> "🌡️"; case 2 -> "💧"; case 3 -> "🧭"; default -> "📊";}; }
+    public static String unit(Short type) { return type == null ? "" : switch(type) {case 1 -> " °C"; case 2 -> " %"; case 3 -> " гПа"; default -> "";}; }
     private static String exact(Double value) {
         return value != null && Double.isFinite(value)
                 ? BigDecimal.valueOf(value).stripTrailingZeros().toPlainString() : format(value);

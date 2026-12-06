@@ -58,10 +58,10 @@ public class Main {
         TelegramBot bot = new TelegramBot(telegram, service, data, data, config.zone);
 
 
-        ApiServer api = new ApiServer(config.httpPort, service, sender, config.notificationDataToken);
+        ApiServer api = new ApiServer(config.httpPort, service);
         var consumer = new RabbitMqConsumer();
         try {
-            consumer.start(config.rabbitMqUri, service, dispatcher);
+            consumer.start(config.rabbitMqUri, service, dispatcher, data);
             digests.start();
             bot.start();
             api.start();

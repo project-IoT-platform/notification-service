@@ -38,22 +38,39 @@ public class TelegramBot {
                     + "(в формате 123e4567-e89b-12d3-a456-426614174000).";
 
     private static final String HELP = """
-            Команды:
-            /status <id устройства> — включено или выключено
-            /avg <id устройства> [с какого момента] — среднее значение телеметрии с этого момента
-                (без момента — за последний час). Примеры момента: 30m, 2h, 1d, 2026-10-31 12:00, 31.10.2026, 12:00
-            /settings <id устройства> — нижняя граница батареи и границы по каждому типу телеметрии
-            /norm <id устройства> <тип телеметрии> <>= или <=> <число> — изменить норму
-                (пример: /norm 123e4567-e89b-12d3-a456-426614174000 1 <= 30)
-            /battery <id устройства> <процент> — изменить минимальный заряд батареи
+            👋 IoT Notifier
+            ━━━━━━━━━━━━━━━
+            📊 /avg — среднее показание
+            Формат: /avg <ID> [период]
+            Пример: /avg <ID> 30m
+            30m — минуты, 2h — часы, 1d — сутки.
+            Также: 2026-10-31 12:00, 31.10.2026 12:00, 12:00.
+            Без периода — последний час.
+
+            ⚙️ /settings — настройки устройства
+            Формат: /settings <ID>
+
+            🌡 /norm — изменение порога
+            Формат: /norm <ID> <тип> <оператор> <число>
+            Примеры: /norm <ID> 1 <= 30
+            /norm <ID> 1 >= 15
+
+            🔋 /battery — минимальный заряд
+            Формат: /battery <ID> <процент>
+            Пример: /battery <ID> 20
+            Допустимо: 0–100%.
+            ━━━━━━━━━━━━━━━
+            🔔 Автоматические уведомления о нарушении норм.
+            💡 Замените <ID> на UUID устройства из IoT Core.
+            /help — это меню.
             """;
 
     private static final String AVG_USAGE = """
-            Не удалось понять момент начала.
-            Формат: /avg <id устройства> [момент]
-            Момент: 30m (минут назад), 2h (часов назад), 1d (дней назад),
-            2026-10-31 12:00, 2026-10-31, 31.10.2026 12:00, 12:00 (сегодня).
-            Без момента считается последний час.""";
+            ⚠️ Проверьте формат команды.
+            /avg <ID> [период]
+            Пример: /avg <ID> 30m
+            Период: 30m, 2h, 1d, 2026-10-31 12:00, 12:00.
+            Без периода — последний час.""";
 
     private static final Pattern RELATIVE = Pattern.compile("^(\\d{1,6})\\s*([mhdмчд])$");
     private static final List<DateTimeFormatter> DATE_TIME_FORMATS = List.of(
@@ -150,7 +167,7 @@ public class TelegramBot {
             return handleCommand(text, user.get());
         } catch (Exception e) {
             LOG.log(System.Logger.Level.ERROR, "Ошибка обработки сообщения из чата " + chatId + ": " + command(text), e);
-            return "Внутренняя ошибка.";
+            return "⚠️ Сервис временно недоступен. Попробуйте позже.";
         }
     }
 
@@ -185,23 +202,33 @@ public class TelegramBot {
         try {
             return switch (cmd) {
                 case "/start", "/help" -> "Вы вошли как " + user.displayName() + ".\n\n" + HELP;
-                case "/status" -> notifications.statusText(UUID.fromString(arg(p, 1)), user);
                 case "/avg" -> avgCommand(p, user);
-                case "/settings" -> notifications.settingsText(UUID.fromString(arg(p, 1)), user);
+                case "/settings" -> {
+                    if (p.length != 2) throw new IllegalArgumentException();
+                    yield notifications.settingsText(UUID.fromString(arg(p, 1)), user);
+                }
                 case "/norm" -> normCommand(p, user);
                 case "/battery" -> {
+                    if (p.length != 3) throw new IllegalArgumentException();
                     UUID id = UUID.fromString(arg(p, 1));
-                    notifications.setBatteryLimit(id, user, Integer.parseInt(arg(p, 2)));
-                    yield "Минимальный заряд изменён.\n" + notifications.settingsText(id, user);
+                    int value = Integer.parseInt(arg(p, 2));
+                    notifications.setBatteryLimit(id, user, value);
+                    yield "✅ Порог заряда успешно изменён\n━━━━━━━━━━━━━━━\n🔋 Минимальный заряд: " + value + "%";
                 }
-                default -> "Неизвестная команда.\n" + HELP;
+                default -> "⚠️ Неизвестная команда. /help — список команд.";
             };
         } catch (NotFoundException e) {
-            return e.getMessage();
+            return "⚠️ " + e.getMessage();
         } catch (ValidationException e) {
-            return "Некорректное значение: " + e.getErrors();
+            return "⚠️ Некорректное значение: " + e.getErrors();
         } catch (IllegalArgumentException e) {
-            return "Неверный формат команды.\n" + HELP;
+            return switch (cmd) {
+                case "/avg" -> AVG_USAGE;
+                case "/norm" -> NORM_USAGE;
+                case "/settings" -> "⚠️ Формат: /settings <ID устройства>";
+                case "/battery" -> "⚠️ Формат: /battery <ID устройства> <процент>\nПример: /battery <ID> 20";
+                default -> "⚠️ Неверный формат. /help — список команд.";
+            };
         }
     }
 

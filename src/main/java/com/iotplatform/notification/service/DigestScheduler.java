@@ -99,11 +99,12 @@ public class DigestScheduler {
         List<Notification> events = new ArrayList<>();
         List<Long> ids = new ArrayList<>();
         for (DeliveryStore.Buffered b : items) {
-            events.add(b.notification());
+            if (!Dispatcher.suppressed(b.notification())) events.add(b.notification());
             ids.add(b.id());
         }
         // одно событие уходит как есть (привычный вид письма), несколько — общей сводкой
-        Notification toSend = events.size() == 1 ? events.get(0) : Digests.build(g.userId(), events, zone, now);
+        if (events.isEmpty()) { store.delete(ids); return; }
+        Notification toSend = Digests.build(g.userId(), events, zone, now);
 
         Dispatcher.Result result = dispatcher.deliverVia(g.channel(), toSend);
         if (result.status() == Channel.Status.FAILED) {

@@ -75,7 +75,11 @@ public final class Fakes {
     public static class SettingsMem implements SettingsStore {
         public Settings value = new Settings(25.0, 5.0);
         @Override public Settings defaults() { return value; }
-        @Override public void saveDefaults(Settings s) { value = s; }
+        @Override public Settings saveDefaults(Number norm, Number deviation) {
+            value = new Settings(norm == null ? value.norm() : norm.doubleValue(),
+                    deviation == null ? value.deviation() : deviation.doubleValue());
+            return value;
+        }
     }
 
     public static class Limits implements DeviceLimits {

@@ -39,3 +39,13 @@ build/
 ### Mac OS ###
 .DS_Store
 /notification.local.properties
+
+# Local files and backups
+*.backup
+*.backup-*
+*.bak
+*.log
+logs/
+/checks/
+.env
+.env.*

@@ -1,6 +1,7 @@
 package com.iotplatform.notification.channel;
 
 import com.iotplatform.notification.data.PlatformData;
+import com.iotplatform.notification.data.EventDeliveryStore.ResetMail;
 import com.iotplatform.notification.email.EmailRenderer;
 import com.iotplatform.notification.email.EmailSender;
 import com.iotplatform.notification.exception.DeliveryException;
@@ -33,6 +34,11 @@ public class EmailChannel implements Channel {
 
     @Override
     public Status send(Notification n) throws DeliveryException {
+        return send(n, 0);
+    }
+
+    @Override
+    public Status send(Notification n, long deadlineNanos) throws DeliveryException {
         if (!n.type().byEmail()) return Status.SKIPPED;
         Optional<User> user = platform.findUser(n.userId());
         if (user.isEmpty() || user.get().email() == null || user.get().email().isBlank()) {
@@ -44,7 +50,21 @@ public class EmailChannel implements Channel {
         } catch (RuntimeException e) {
             throw new DeliveryException("Не удалось сформировать письмо: " + e.getMessage(), e);
         }
-        sender.send(user.get().email(), mail.subject(), mail.html(), mail.text());
+        if (deadlineNanos == 0) sender.send(user.get().email(), mail.subject(), mail.html(), mail.text());
+        else sender.send(user.get().email(), mail.subject(), mail.html(), mail.text(), deadlineNanos);
+        return Status.SENT;
+    }
+
+    Status sendPasswordReset(ResetMail mail, long deadlineNanos) throws DeliveryException {
+        if (!enabled()) {
+            throw new DeliveryException("SMTP unavailable for password recovery", null, DeliveryException.Kind.TEMPORARY);
+        }
+        String password = mail.resetLink();
+        if (!password.matches("[A-Za-z0-9_-]{43}")) {
+            throw new DeliveryException("Invalid recovery password", null, DeliveryException.Kind.PERMANENT);
+        }
+        EmailRenderer.Mail rendered = renderer.renderPasswordReset(password);
+        sender.send(mail.email(), rendered.subject(), rendered.html(), rendered.text(), deadlineNanos);
         return Status.SENT;
     }
 }

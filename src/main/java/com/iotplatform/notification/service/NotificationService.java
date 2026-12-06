@@ -11,6 +11,7 @@ import com.iotplatform.notification.exception.ValidationException;
 import com.iotplatform.notification.model.Device;
 import com.iotplatform.notification.model.NormOperator;
 import com.iotplatform.notification.model.Notifications;
+import com.iotplatform.notification.model.Notification;
 import com.iotplatform.notification.model.Reading;
 import com.iotplatform.notification.model.Settings;
 import com.iotplatform.notification.model.TelemetryLimit;
@@ -68,32 +69,43 @@ public class NotificationService {
     // ---- события от IoT Core ----
 
     public void notifyRegistered(Device d) {
-        if (d.userId() == null) {
-            LOG.log(System.Logger.Level.INFO, "Регистрация устройства " + d.id() + ": нет владельца, письмо не шлём");
-            return;
-        }
-        LOG.log(System.Logger.Level.INFO, "Регистрация устройства " + d.id() + ": уведомляем владельца " + d.userId());
-        dispatcher.send(Notifications.deviceRegistered(d, Instant.now()));
+        sendEvent(deviceRegistered(d));
     }
 
-    /** Новый пользователь: письмо с его id. */
+    Notification deviceRegistered(Device d) {
+        return d.userId() == null ? null : Notifications.deviceRegistered(d, Instant.now());
+    }
+
     public void notifyUserRegistered(UUID userId, String username) {
-        LOG.log(System.Logger.Level.INFO, "Регистрация пользователя " + userId + ": отправляем письмо с id");
-        dispatcher.send(Notifications.userRegistered(userId, username, Instant.now()));
+        sendEvent(userRegistered(userId, username));
     }
 
-    /** IoT Core уже решил, что заряд ниже нормы и что уведомление нужно (повторы он отсекает сам). */
+    Notification userRegistered(UUID userId, String username) {
+        return Notifications.userRegistered(userId, username, Instant.now());
+    }
+
     public void batteryLow(UUID deviceId, int level, Integer belowBy, Integer lowerBound) {
-        Optional<Device> d = ownedDevice(deviceId, "низкий заряд");
-        d.ifPresent(device -> dispatcher.send(
-                Notifications.lowBattery(device, level, belowBy, lowerBound, Instant.now())));
+        sendEvent(lowBattery(deviceId, level, belowBy, lowerBound));
     }
 
-    /** IoT Core уже решил, что показание вне нормы. */
+    Notification lowBattery(UUID deviceId, int level, Integer belowBy, Integer lowerBound) {
+        return ownedDevice(deviceId, "низкий заряд")
+                .map(device -> Notifications.lowBattery(device, level, belowBy, lowerBound, Instant.now()))
+                .orElse(null);
+    }
+
     public void telemetryAlert(Reading r, Double deviation, Double lowerBound, Double upperBound) {
-        Optional<Device> d = ownedDevice(r.deviceId(), "отклонение телеметрии");
-        d.ifPresent(device -> dispatcher.send(
-                Notifications.telemetryAlert(device, r, deviation, lowerBound, upperBound, Instant.now())));
+        sendEvent(outOfRange(r, deviation, lowerBound, upperBound));
+    }
+
+    Notification outOfRange(Reading r, Double deviation, Double lowerBound, Double upperBound) {
+        return ownedDevice(r.deviceId(), "отклонение телеметрии")
+                .map(device -> Notifications.telemetryAlert(device, r, deviation, lowerBound, upperBound, Instant.now()))
+                .orElse(null);
+    }
+
+    void sendEvent(Notification notification) {
+        if (notification != null) dispatcher.send(notification);
     }
 
     private Optional<Device> ownedDevice(UUID deviceId, String what) {
@@ -113,10 +125,16 @@ public class NotificationService {
     /** Отправляет статус владельцу и возвращает состояние (true = включено). */
     public boolean sendStatus(UUID deviceId) {
         Device d = platform.findDevice(deviceId).orElseThrow(() -> new NotFoundException(deviceId));
-        if (d.userId() != null) {
-            dispatcher.send(Notifications.deviceStatus(d, Instant.now()));
-        }
+        sendEvent(statusNotification(d));
         return d.on();
+    }
+
+    Notification deviceStatusRequested(UUID deviceId) {
+        return platform.findDevice(deviceId).map(NotificationService::statusNotification).orElse(null);
+    }
+
+    private static Notification statusNotification(Device device) {
+        return device.userId() == null ? null : Notifications.deviceStatus(device, Instant.now());
     }
 
     // ---- лимиты устройства для фронтенда (GET/PUT /devices/{id}/limits) ----
@@ -212,16 +230,16 @@ public class NotificationService {
     public String settingsText(UUID deviceId, User requester) {
         Device d = deviceFor(deviceId, requester);
         DeviceLimits.Snapshot snapshot = limits.getLimits(deviceId);
-        StringBuilder sb = new StringBuilder("Устройство ").append(d.name()).append("\n");
-        sb.append("Нижняя граница заряда батареи: ")
+        StringBuilder sb = new StringBuilder("⚙️ Настройки устройства\n━━━━━━━━━━━━━━━\n📡 Устройство: ").append(d.name()).append("\n\n");
+        sb.append("🔋 Минимальный заряд: ")
                 .append(Optional.ofNullable(snapshot.batteryLimit()).map(v -> v + "%").orElse("не задана"));
         List<TelemetryLimit> list = snapshot.telemetryLimits();
         if (list.isEmpty()) {
             sb.append("\nГраницы телеметрии не заданы");
         } else {
-            sb.append("\nГраницы телеметрии:");
+            sb.append("\n\n📊 Границы телеметрии:");
             for (TelemetryLimit l : list) {
-                sb.append("\nтип ").append(l.telemetryType());
+                sb.append("\n• Тип ").append(l.telemetryType());
                 if (l.lowerBound() != null) sb.append(": нижняя граница ").append(Notifications.format(l.lowerBound()));
                 if (l.upperBound() != null) sb.append(": верхняя граница ").append(Notifications.format(l.upperBound()));
                 if (l.lowerBound() == null && l.upperBound() == null) sb.append(": границ нет");
@@ -237,7 +255,8 @@ public class NotificationService {
         if (!Double.isFinite(value)) throw new ValidationException(Map.of("value", "должно быть числом"));
         NormRules.Result result = normRules.setNorm(deviceId, telemetryType, operator, value);
         String verb = switch (result) { case CREATED -> "добавлена"; case UPDATED -> "изменена"; case SAVED -> "сохранена"; };
-        return "Норма " + verb + ": тип " + telemetryType + " " + operator.symbol() + " "
+        return "✅ Норма " + verb + "\n━━━━━━━━━━━━━━━\n📡 Устройство: " + deviceId
+                + "\n📊 Тип телеметрии: " + telemetryType + "\n🌡 Новый порог: " + operator.symbol() + " "
                 + Notifications.format(value);
     }
 
@@ -260,38 +279,19 @@ public class NotificationService {
         String from = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm").withZone(zone).format(since)
                 + " (" + zone.getId() + ")";
         if (avg.isEmpty()) {
-            return "Устройство " + d.name() + ": с " + from + " показаний нет";
+            return "📊 Средние показания\n━━━━━━━━━━━━━━━\n📡 Устройство: " + d.name() + "\n🕒 С: " + from + "\n\nℹ️ За этот период показаний нет.";
         }
-        return String.format(Locale.ROOT, "Устройство %s: среднее с %s: %.2f", d.name(), from, avg.getAsDouble());
+        return String.format(Locale.ROOT, "📊 Средние показания\n━━━━━━━━━━━━━━━\n📡 Устройство: %s\n🕒 С: %s\n\nСреднее значение: %.2f", d.name(), from, avg.getAsDouble());
     }
 
-    // ---- общие значения (GET/PUT /settings от IoT Core) ----
+    // ---- общие значения (GET/PUT /settings) ----
 
     public Settings getDefaults() {
         return settings.defaults();
     }
 
-    public synchronized Settings updateDefaults(Settings s) {
-        validateDefaults(s.norm(), s.deviation());
-        Settings current = settings.defaults();
-        settings.saveDefaults(new Settings(
-                s.norm() != null ? s.norm() : current.norm(),
-                s.deviation() != null ? s.deviation() : current.deviation()));
-        return settings.defaults();
-    }
-
-    private static void validateDefaults(Double norm, Double deviation) {
-        Map<String, String> errors = new LinkedHashMap<>();
-        if (norm == null && deviation == null) {
-            errors.put("body", "укажите norm и/или deviation");
-        }
-        if (norm != null && !Double.isFinite(norm)) {
-            errors.put("norm", "должно быть числом");
-        }
-        if (deviation != null && (!Double.isFinite(deviation) || deviation < 0)) {
-            errors.put("deviation", "должно быть числом не меньше 0");
-        }
-        if (!errors.isEmpty()) throw new ValidationException(errors);
+    public Settings updateDefaults(Number norm, Number deviation) {
+        return settings.saveDefaults(norm, deviation);
     }
 
     private Device deviceFor(UUID deviceId, User requester) {

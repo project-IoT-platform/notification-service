@@ -8,7 +8,7 @@ import java.time.Instant;
 import java.util.*;
 
 public final class HttpCoreData
-        implements ChatLinks, DeliveryStore, DeviceLimits, PlatformData, NormRules, SettingsStore {
+        implements ChatLinks, DeliveryStore, DeviceLimits, PlatformData, NormRules, SettingsStore, EventDeliveryStore {
     private final CoreClient core;
 
     public HttpCoreData(CoreClient core) {
@@ -52,6 +52,57 @@ public final class HttpCoreData
     }
 
     public void enqueue(String channel, Notification n) {
+        core.write("POST", "/buffer", bufferBody(channel, n));
+    }
+
+    @Override
+    public Claim claim(UUID event, String channel) {
+        var reply = core.write("POST", eventPath(event, channel, "claim"), null);
+        State state = State.valueOf(string(reply, "state"));
+        return switch (state) {
+            case ACQUIRED -> new Claim(state, UUID.fromString(string(reply, "claimToken")),
+                    Instant.parse(string(reply, "leaseUntil")));
+            case BUSY -> new Claim(state, null, Instant.parse(string(reply, "leaseUntil")));
+            case COMPLETED -> new Claim(state, null, null);
+        };
+    }
+
+    @Override
+    public void complete(UUID event, String channel, UUID token, Outcome outcome) {
+        core.write("POST", eventPath(event, channel, "complete"), Map.of("claimToken", token, "outcome", outcome));
+    }
+
+    @Override
+    public void release(UUID event, String channel, UUID token) {
+        core.write("POST", eventPath(event, channel, "release"), Map.of("claimToken", token));
+    }
+
+    @Override
+    public void buffer(UUID event, String channel, UUID token, Notification n) {
+        var body = bufferBody(channel, n);
+        body.put("eventId", event);
+        body.put("claimToken", token);
+        core.write("POST", eventPath(event, channel, "buffer"), body);
+    }
+
+    @Override
+    public Optional<ResetMail> passwordReset(UUID requestId) {
+        var reply = core.find("/password-recoveries/" + requestId);
+        if (reply == null) return Optional.empty();
+        return Optional.of(new ResetMail(string(reply, "email"), string(reply, "resetLink"),
+                Instant.parse(string(reply, "expiresAt"))));
+    }
+
+    @Override
+    public void erasePasswordReset(UUID requestId) {
+        core.write("DELETE", "/password-recoveries/" + requestId, null);
+    }
+
+    private static String eventPath(UUID event, String channel, String operation) {
+        return "/events/" + event + "/" + channel + "/" + operation;
+    }
+
+    private static Map<String, Object> bufferBody(String channel, Notification n) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("channel", channel);
         m.put("type", n.type().name());
@@ -62,7 +113,7 @@ public final class HttpCoreData
         m.put("description", n.description());
         m.put("details", n.details());
         m.put("telegramText", n.telegramText());
-        core.write("POST", "/buffer", m);
+        return m;
     }
 
     public List<Group> pendingGroups() {
@@ -216,12 +267,18 @@ public final class HttpCoreData
 
     // SettingsStore
     public Settings defaults() {
-        var n = core.read("/settings");
-        return new Settings(number(n, "norm"), number(n, "deviation"));
+        return readDefaults(core.read("/settings"));
     }
 
-    public void saveDefaults(Settings s) {
-        core.write("PUT", "/settings", s);
+    public Settings saveDefaults(Number norm, Number deviation) {
+        var changes = new LinkedHashMap<String, Number>();
+        if (norm != null) changes.put("norm", norm);
+        if (deviation != null) changes.put("deviation", deviation);
+        return readDefaults(core.write("PUT", "/settings?return=representation", changes));
+    }
+
+    private static Settings readDefaults(JsonNode n) {
+        return new Settings(number(n, "norm"), number(n, "deviation"));
     }
 
     // DataJson
